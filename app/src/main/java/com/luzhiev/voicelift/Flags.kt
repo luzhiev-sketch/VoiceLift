@@ -16,9 +16,6 @@ object Flags {
     /** Also feed apps recording with the plain MIC preset (voice notes, recorders). */
     const val ALSO_MIC = 16
 
-    /** AI background removal (DeepFilterNet) before the voice chain. */
-    const val AI = 32
-
     /** Mic preset VoiceLift itself records with. When ALSO_MIC is on it must not be MIC, or we'd hear ourselves. */
     fun captureSource(flags: Int, unprocessedOk: Boolean): Int = when {
         (flags and RAW) != 0 && unprocessedOk -> android.media.MediaRecorder.AudioSource.UNPROCESSED

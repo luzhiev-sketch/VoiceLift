@@ -68,7 +68,13 @@ class VoiceService : IVoiceService.Stub {
     @Volatile private var blocks = 0L
     @Volatile private var silentBlocks = 0L
     @Volatile private var errors = 0L
-    @Volatile private var ai: AiDenoise? = null
+    @Volatile private var stereo = false
+    @Volatile private var near: NearField? = null
+
+    // Last 15 s of the raw mic input (interleaved stereo PCM16) for "Save raw mics".
+    private val rawRing = ShortArray(SR * 15 * 2)
+    @Volatile private var rawPos = 0
+    @Volatile private var rawFilled = false
 
     private fun log(msg: String) {
         synchronized(logLines) {
@@ -167,16 +173,6 @@ class VoiceService : IVoiceService.Stub {
             }
         }
 
-        if ((f and Flags.AI) != 0 && (f and Flags.TONE) == 0) {
-            try {
-                ai = AiDenoise(base, aiStrength(params)) { log(it) }
-                log("AI removal: loading model…")
-            } catch (t: Throwable) {
-                ai = null
-                log("AI removal unavailable: ${t.msg()}")
-            }
-        }
-
         running = true
         worker = Thread({ loop() }, "VoiceLift-DSP").also { it.start() }
         log("RUNNING. Call apps now hear VoiceLift.")
@@ -245,7 +241,8 @@ class VoiceService : IVoiceService.Stub {
             sb.append("● RUNNING").append(if ((flags and Flags.TONE) != 0) "  (test tone)" else "").append('\n')
             sb.append(String.format(Locale.US, "in %.0f dB   out %.0f dB\n", inDb, outDb))
             sb.append("blocks $blocks   silent $silentBlocks   errors $errors\n")
-            ai?.let { sb.append(if (it.ready) "AI removal: on\n" else "AI removal: loading…\n") }
+            val nf = near
+            sb.append(if (stereo && nf != null) nf.describe() else "1 mic (no close-voice focus)").append('\n')
         } else {
             sb.append("○ stopped\n")
         }
@@ -350,25 +347,51 @@ class VoiceService : IVoiceService.Stub {
     }
 
     @SuppressLint("MissingPermission")
+    private fun buildRecord(ctx: Context, src: Int, mask: Int): AudioRecord? {
+        return try {
+            val fmt = AudioFormat.Builder()
+                .setSampleRate(SR)
+                .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                .setChannelMask(mask)
+                .build()
+            val min = AudioRecord.getMinBufferSize(SR, mask, AudioFormat.ENCODING_PCM_FLOAT)
+            val r = AudioRecord.Builder()
+                .setContext(ctx)
+                .setAudioSource(src)
+                .setAudioFormat(fmt)
+                .setBufferSizeInBytes(max(min, SR / 5 * 8))
+                .build()
+            if (r.state == AudioRecord.STATE_INITIALIZED) r else {
+                r.release(); null
+            }
+        } catch (t: Throwable) {
+            log("record ${if (mask == AudioFormat.CHANNEL_IN_STEREO) "stereo" else "mono"}: ${t.msg()}")
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
     private fun openRecord(ctx: Context, am: AudioManager) {
         val unprocessedOk = am.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
         val src = Flags.captureSource(flags, unprocessedOk)
-        val fmt = AudioFormat.Builder()
-            .setSampleRate(SR)
-            .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-            .build()
-        val min = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT)
-        val r = AudioRecord.Builder()
-            .setContext(ctx)
-            .setAudioSource(src)
-            .setAudioFormat(fmt)
-            .setBufferSizeInBytes(max(min, SR / 5 * 4))
-            .build()
-        if (r.state != AudioRecord.STATE_INITIALIZED) {
+        // Both mics if the phone allows it: lets VoiceLift tell your close voice from far sound.
+        var r = buildRecord(ctx, src, AudioFormat.CHANNEL_IN_STEREO)
+        stereo = r != null && r.channelCount == 2
+        if (stereo) {
+            near = NearField().also { it.setFocus(focusOf(params)) }
+            r!!.startRecording()
+            if (r.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                record = r
+                log("mic ok, 2 mics, source=${Flags.sourceName(src)}")
+                return
+            }
+            log("stereo mic did not start, trying 1 mic")
             r.release()
-            throw IllegalStateException("AudioRecord not initialized (mic permission for shell?)")
+            stereo = false
+            near = null
         }
+        r = buildRecord(ctx, src, AudioFormat.CHANNEL_IN_MONO)
+            ?: throw IllegalStateException("AudioRecord not initialized (mic permission for shell?)")
         if ((flags and Flags.BOTTOM_MIC) != 0) {
             val bottom = am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull {
                 it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC && it.address == "bottom"
@@ -389,6 +412,50 @@ class VoiceService : IVoiceService.Stub {
         log("mic ok, source=${Flags.sourceName(src)} (unprocessed supported=$unprocessedOk)")
     }
 
+    private fun focusOf(p: FloatArray): Double =
+        if (p.size > 8) (p[8] / 100f).toDouble() else (Dsp.DEFAULTS[8] / 100f).toDouble()
+
+    private fun keepRaw(a: Float, b: Float) {
+        val pos = rawPos
+        rawRing[pos] = (a.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+        rawRing[pos + 1] = (b.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+        val np = pos + 2
+        if (np >= rawRing.size) {
+            rawPos = 0; rawFilled = true
+        } else rawPos = np
+    }
+
+    override fun saveRaw(): String {
+        return try {
+            val end = rawPos
+            val total = if (rawFilled) rawRing.size else end
+            if (total < SR * 2) return if (running) "Talk a few more seconds, then tap again" else "VoiceLift is stopped: tap Start, talk ~15 s, then tap this while it is still running"
+            val pcm = ShortArray(total)
+            if (rawFilled) {
+                System.arraycopy(rawRing, end, pcm, 0, rawRing.size - end)
+                System.arraycopy(rawRing, 0, pcm, rawRing.size - end, end)
+            } else System.arraycopy(rawRing, 0, pcm, 0, end)
+            val dir = java.io.File("/sdcard/Download/VoiceLift")
+            dir.mkdirs()
+            val name = "raw_" + SimpleDateFormat("MMdd_HHmmss", Locale.US).format(Date()) +
+                (if (stereo) "_2mic" else "_1mic") + ".wav"
+            val f = java.io.File(dir, name)
+            val bb = ByteBuffer.allocate(44 + pcm.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+            val dataLen = pcm.size * 2
+            bb.put("RIFF".toByteArray()).putInt(36 + dataLen).put("WAVE".toByteArray())
+            bb.put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(2).putInt(SR).putInt(SR * 4)
+                .putShort(4).putShort(16)
+            bb.put("data".toByteArray()).putInt(dataLen)
+            for (v in pcm) bb.putShort(v)
+            f.writeBytes(bb.array())
+            log("saved ${f.path}")
+            "Saved Download/VoiceLift/$name"
+        } catch (t: Throwable) {
+            log("save raw failed: ${t.msg()}")
+            "Save failed: ${t.msg()}"
+        }
+    }
+
     // ── Audio loop ──────────────────────────────────────────────────────────
 
     private fun loop() {
@@ -400,6 +467,8 @@ class VoiceService : IVoiceService.Stub {
         var ver = -1
         val n = 480 // 10 ms
         val buf = FloatArray(n)
+        val sbuf = FloatArray(n * 2)
+        rawPos = 0; rawFilled = false
         val out = ShortArray(n * 2)
         val tone = (flags and Flags.TONE) != 0
         val fromPipe = !tone && (flags and Flags.APP_CAPTURE) != 0
@@ -414,7 +483,7 @@ class VoiceService : IVoiceService.Stub {
                 if (ver != paramsVersion) {
                     ver = paramsVersion
                     dsp.set(params)
-                    ai?.setStrength(aiStrength(params))
+                    near?.setFocus(focusOf(params))
                 }
                 val got: Int
                 if (tone) {
@@ -445,6 +514,17 @@ class VoiceService : IVoiceService.Stub {
                     pipeFloats.rewind()
                     pipeFloats.get(buf, 0, n)
                     got = n
+                } else if (stereo) {
+                    val r = record?.read(sbuf, 0, n * 2, AudioRecord.READ_BLOCKING) ?: -1
+                    if (r <= 1) {
+                        errors++
+                        if (errors % 50 == 1L) log("mic read error $r")
+                        SystemClock.sleep(10)
+                        continue
+                    }
+                    got = r / 2
+                    for (i in 0 until got) keepRaw(sbuf[2 * i], sbuf[2 * i + 1])
+                    near?.process(sbuf, got, buf)
                 } else {
                     got = record?.read(buf, 0, n, AudioRecord.READ_BLOCKING) ?: -1
                     if (got <= 0) {
@@ -453,22 +533,12 @@ class VoiceService : IVoiceService.Stub {
                         SystemClock.sleep(10)
                         continue
                     }
+                    for (i in 0 until got) keepRaw(buf[i], buf[i])
                 }
 
                 inDb = levelDb(buf, got)
                 if (inDb < -90f) silentBlocks++
-                if (!tone) {
-                    val a = ai
-                    if (a != null) {
-                        try {
-                            a.process(buf, got)
-                        } catch (t: Throwable) {
-                            ai = null
-                            log("AI removal stopped: ${t.msg()}")
-                        }
-                    }
-                    dsp.process(buf, got)
-                }
+                if (!tone) dsp.process(buf, got)
                 outDb = levelDb(buf, got)
 
                 for (i in 0 until got) {
@@ -500,8 +570,6 @@ class VoiceService : IVoiceService.Stub {
 
     // ── Teardown ────────────────────────────────────────────────────────────
 
-    private fun aiStrength(p: FloatArray): Float = if (p.size > 8) p[8] else Dsp.DEFAULTS[8]
-
     private fun stopInternal() {
         running = false
         worker?.let {
@@ -516,8 +584,8 @@ class VoiceService : IVoiceService.Stub {
             it.release()
         }
         record = null
-        ai?.release()
-        ai = null
+        stereo = false
+        near = null
         track?.let {
             try { it.stop() } catch (_: Throwable) {}
             it.release()

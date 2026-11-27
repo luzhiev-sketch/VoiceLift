@@ -51,7 +51,7 @@ class MainActivity : Activity() {
         Knob("out", "Output gain", -12f, 12f, Dsp.DEFAULTS[5], " dB"),
         Knob("cut", "Background cut (PC sound, room)", 0f, 100f, Dsp.DEFAULTS[6], " %"),
         Knob("breath", "Breath (keeps your breaths, not birds)", 0f, 12f, Dsp.DEFAULTS[7], " dB"),
-        Knob("ai", "AI removal max (dB): higher = removes more, may touch breaths", 0f, 40f, Dsp.DEFAULTS[8], " dB"),
+        Knob("focus", "Close-voice focus (2 mics: cuts PC/birds while you talk)", 0f, 100f, Dsp.DEFAULTS[8], " %"),
     )
     private val values = FloatArray(knobs.size)
 
@@ -62,7 +62,6 @@ class MainActivity : Activity() {
     private lateinit var rawBox: CheckBox
     private lateinit var bottomBox: CheckBox
     private lateinit var alsoMicBox: CheckBox
-    private lateinit var aiBox: CheckBox
     private lateinit var testInfo: TextView
     @Volatile private var testBusy = false
     private var testClip: ShortArray? = null
@@ -222,7 +221,6 @@ class MainActivity : Activity() {
         if (rawBox.isChecked) f = f or Flags.RAW
         if (bottomBox.isChecked) f = f or Flags.BOTTOM_MIC
         if (alsoMicBox.isChecked) f = f or Flags.ALSO_MIC
-        if (aiBox.isChecked) f = f or Flags.AI
         return f
     }
 
@@ -519,12 +517,6 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("alsoMic", false)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("alsoMic", c).apply() }
         }
-        aiBox = CheckBox(this).apply {
-            text = "AI background removal (DeepFilterNet) – off = pure build 8"
-            isChecked = prefs.getBoolean("ai", false)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("ai", c).apply() }
-        }
-        root.addView(aiBox)
         root.addView(toneBox)
         root.addView(rawBox)
         root.addView(bottomBox)
@@ -568,6 +560,14 @@ class MainActivity : Activity() {
             text = ""
         }
         root.addView(testInfo)
+
+        root.addView(Button(this).apply {
+            text = "Save raw mics (last 15 s, for tuning)"
+            setOnClickListener {
+                val msg = try { service?.saveRaw() ?: "Start VoiceLift first" } catch (t: Throwable) { "Save failed: ${t.message}" }
+                testInfo.text = msg
+            }
+        })
 
         root.addView(Button(this).apply {
             text = "Reset sliders"
@@ -639,6 +639,6 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        private const val PRESET_VERSION = 10
+        private const val PRESET_VERSION = 7
     }
 }
