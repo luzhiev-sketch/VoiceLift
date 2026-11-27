@@ -99,6 +99,7 @@ class Dsp(private val sr: Double) {
     private val low = Biquad()
     private val presence = Biquad()
     private val air = Biquad()
+    private val mud = Biquad()
 
     private var inGain = 1.0
     private var outGain = 1.0
@@ -111,8 +112,18 @@ class Dsp(private val sr: Double) {
 
     // Background cut (downward expander with hold)
     private var gateOn = false
-    private var gateThrDb = -60.0
+    private var gateMarginDb = 13.0   // how far above the background floor counts as "you"
     private var gateRangeDb = 0.0
+    // Adaptive background floor (minimum statistics): the quietest 100 ms block
+    // of the last 2 s. Speech always has gaps, PC sound doesn't, so this tracks the background.
+    private var floorDb = -60.0
+    private var floorTarget = -60.0
+    private val floorSmooth = exp(-1.0 / (0.25 * sr))
+    private val blockLen = (0.1 * sr).toInt()
+    private var blockSum = 0.0
+    private var blockCount = 0
+    private val ring = DoubleArray(20) { Double.NaN }
+    private var ringPos = 0
     private var gateEnv = 0.0
     private var holdLeft = 0
     private var gateGainDb = 0.0
@@ -123,16 +134,20 @@ class Dsp(private val sr: Double) {
     private val closeCoef = exp(-1.0 / (0.080 * sr))
 
     init {
-        set(floatArrayOf(0f, 4f, 3f, 2f, 50f, 0f, 40f))
+        set(DEFAULTS)
     }
 
     fun set(p: FloatArray) {
         if (p.size < 6) return
         inGain = dbToLin(p[0].toDouble())
-        hp.highPass(45.0, 0.707, sr)
-        low.lowShelf(160.0, p[1].toDouble(), sr)
-        presence.peak(3200.0, p[2].toDouble(), 0.9, sr)
-        air.highShelf(9000.0, p[3].toDouble(), sr)
+        // Tuned from the owner's voice profile: fundamental ~72-100 Hz (median 76),
+        // energy centroid ~440 Hz, 1-4 kHz sits ~23 dB under the lows, background
+        // music/PC sound peaks at 250-300 Hz and hiss dominates above ~6.5 kHz.
+        hp.highPass(45.0, 0.707, sr)                       // rumble only, keeps the 72 Hz fundamental
+        low.lowShelf(120.0, p[1].toDouble(), sr)           // depth: fundamental + first harmonics
+        mud.peak(300.0, -2.5, 1.0, sr)                     // de-box, also where PC sound sits
+        presence.peak(2800.0, p[2].toDouble(), 0.7, sr)    // crisp consonants and kisses
+        air.highShelf(7000.0, p[3].toDouble(), sr)         // breath; keep low, hiss lives up here
         val lift = (p[4] / 100f).toDouble().coerceIn(0.0, 1.0)
         thrDb = -18.0 - 22.0 * lift
         val ratio = 1.0 + 3.0 * lift
@@ -141,8 +156,9 @@ class Dsp(private val sr: Double) {
         outGain = dbToLin(p[5].toDouble())
         val cut = if (p.size > 6) (p[6] / 100f).toDouble().coerceIn(0.0, 1.0) else 0.0
         gateOn = cut > 0.001
-        gateThrDb = -62.0 + 30.0 * cut   // 40% -> -50 dB, 100% -> -32 dB
-        gateRangeDb = 6.0 + 24.0 * cut   // max attenuation
+        // Tuned on the owner's recording: margins above ~15 dB start eating soft speech.
+        gateMarginDb = 12.0 + 4.0 * cut  // 50% -> you must be 14 dB above the background
+        gateRangeDb = 6.0 + 30.0 * cut   // how far the background is pushed down: 50% -> 21 dB
     }
 
     fun process(buf: FloatArray, n: Int) {
@@ -150,6 +166,7 @@ class Dsp(private val sr: Double) {
             var x = buf[i] * inGain
             x = hp.process(x)
             x = low.process(x)
+            x = mud.process(x)
             x = presence.process(x)
             x = air.process(x)
 
@@ -166,7 +183,20 @@ class Dsp(private val sr: Double) {
                     gateEnv = gateRel * gateEnv + (1 - gateRel) * ga
                 }
                 val gDbEnv = LN_TO_DB * ln(gateEnv + 1e-9)
-                val target = if (gDbEnv >= gateThrDb) 0.0 else -min(gateRangeDb, (gateThrDb - gDbEnv) * 1.5)
+                blockSum += gDbEnv
+                blockCount++
+                if (blockCount >= blockLen) {
+                    ring[ringPos] = blockSum / blockCount
+                    ringPos = (ringPos + 1) % ring.size
+                    blockSum = 0.0
+                    blockCount = 0
+                    var m = Double.MAX_VALUE
+                    for (v in ring) if (!v.isNaN() && v < m) m = v
+                    floorTarget = m.coerceIn(-90.0, -15.0)
+                }
+                floorDb = floorSmooth * floorDb + (1 - floorSmooth) * floorTarget
+                val thr = floorDb + gateMarginDb
+                val target = if (gDbEnv >= thr) 0.0 else -min(gateRangeDb, (thr - gDbEnv) * 1.5)
                 val c = if (target > gateGainDb) openCoef else closeCoef
                 gateGainDb = c * gateGainDb + (1 - c) * target
                 gateMul = dbToLin(gateGainDb)
@@ -190,6 +220,8 @@ class Dsp(private val sr: Double) {
     }
 
     companion object {
+        /** in, depth, clarity, air, lift, out, cut: tuned from the owner's voice profile. */
+        val DEFAULTS = floatArrayOf(0f, 3f, 5f, 1f, 45f, 0f, 50f)
         private const val LN_TO_DB = 8.685889638065035 // 20 / ln(10)
         fun dbToLin(db: Double): Double = exp(db * 0.11512925464970229) // ln(10)/20
     }

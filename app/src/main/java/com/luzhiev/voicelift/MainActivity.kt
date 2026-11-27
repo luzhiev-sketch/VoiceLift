@@ -41,13 +41,13 @@ class MainActivity : Activity() {
     )
 
     private val knobs = listOf(
-        Knob("in", "Input gain", -12f, 12f, 0f, " dB"),
-        Knob("depth", "Depth (low end)", 0f, 12f, 4f, " dB"),
-        Knob("clarity", "Clarity", 0f, 10f, 3f, " dB"),
-        Knob("air", "Air / breath", 0f, 10f, 2f, " dB"),
-        Knob("lift", "Lift quiet sounds (kisses)", 0f, 100f, 50f, " %"),
-        Knob("out", "Output gain", -12f, 12f, 0f, " dB"),
-        Knob("cut", "Background cut (PC sound, room)", 0f, 100f, 40f, " %"),
+        Knob("in", "Input gain", -12f, 12f, Dsp.DEFAULTS[0], " dB"),
+        Knob("depth", "Depth (low end)", 0f, 12f, Dsp.DEFAULTS[1], " dB"),
+        Knob("clarity", "Clarity / crisp", 0f, 10f, Dsp.DEFAULTS[2], " dB"),
+        Knob("air", "Air / breath", 0f, 10f, Dsp.DEFAULTS[3], " dB"),
+        Knob("lift", "Lift quiet sounds (kisses)", 0f, 100f, Dsp.DEFAULTS[4], " %"),
+        Knob("out", "Output gain", -12f, 12f, Dsp.DEFAULTS[5], " dB"),
+        Knob("cut", "Background cut (PC sound, room)", 0f, 100f, Dsp.DEFAULTS[6], " %"),
     )
     private val values = FloatArray(knobs.size)
 
@@ -110,6 +110,12 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // New tuned preset: replace old saved slider values once.
+        if (prefs.getInt("preset", 0) < PRESET_VERSION) {
+            val e = prefs.edit()
+            for (k in knobs) e.remove(k.key)
+            e.putInt("preset", PRESET_VERSION).apply()
+        }
         for (i in knobs.indices) values[i] = prefs.getFloat(knobs[i].key, knobs[i].def)
         setContentView(buildUi())
         Shizuku.addBinderReceivedListenerSticky(binderReceived)
@@ -566,5 +572,9 @@ class MainActivity : Activity() {
         val e = prefs.edit()
         for (i in knobs.indices) e.putFloat(knobs[i].key, values[i])
         e.apply()
+    }
+
+    companion object {
+        private const val PRESET_VERSION = 2
     }
 }
