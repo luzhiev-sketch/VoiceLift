@@ -51,8 +51,6 @@ class MainActivity : Activity() {
         Knob("out", "Output gain", -12f, 12f, Dsp.DEFAULTS[5], " dB"),
         Knob("cut", "Background cut (PC sound, room)", 0f, 100f, Dsp.DEFAULTS[6], " %"),
         Knob("breath", "Breath (keeps your breaths, not birds)", 0f, 12f, Dsp.DEFAULTS[7], " dB"),
-        Knob("focus", "Close-voice focus (2 mics: cuts PC/birds while you talk)", 0f, 100f, Dsp.DEFAULTS[8], " %"),
-        Knob("sexy", "Sexy / intimate (breathy, silky, close)", 0f, 100f, Dsp.DEFAULTS[9], " %"),
     )
     private val values = FloatArray(knobs.size)
 
@@ -563,14 +561,6 @@ class MainActivity : Activity() {
         root.addView(testInfo)
 
         root.addView(Button(this).apply {
-            text = "Save raw mics (last 15 s, for tuning)"
-            setOnClickListener {
-                val msg = try { service?.saveRaw() ?: "Start VoiceLift first" } catch (t: Throwable) { "Save failed: ${t.message}" }
-                testInfo.text = msg
-            }
-        })
-
-        root.addView(Button(this).apply {
             text = "Reset sliders"
             setOnClickListener {
                 for (i in knobs.indices) values[i] = knobs[i].def
@@ -640,6 +630,6 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        private const val PRESET_VERSION = 8
+        private const val PRESET_VERSION = 9
     }
 }

@@ -93,8 +93,7 @@ class Biquad {
  *    adaptive floor (quietest 100 ms block of the last 2 s).
  *
  * Params: [0] input dB, [1] depth dB, [2] clarity dB, [3] air dB, [4] lift 0..100,
- *         [5] output dB, [6] background cut 0..100, [7] breath dB, [8] two-mic focus
- *         (NearField), [9] sexy / intimate 0..100
+ *         [5] output dB, [6] background cut 0..100, [7] breath dB (optional)
  *
  * Mirrored in tools/voicelift_sim.py for offline testing on recordings.
  */
@@ -109,17 +108,6 @@ class Dsp(private val sr: Double) {
     private val presence = Biquad()
     private val sizzle = Biquad()
     private val clarity = Biquad()
-    // Two-mic capture sounds boomier/darker than the 1-mic one (measured on build 10 vs 8).
-    private val tmBoom = Biquad()
-    private val tmMid = Biquad()
-    private val tmHarsh = Biquad()
-    private val tmAir = Biquad()
-    // "Sexy / intimate": silkier 2.8 kHz, a little sheen at 8 kHz, slightly closer feel.
-    // (Build 12 overdid it: +12 dB hiss between words and too airy while talking.)
-    private val silk = Biquad()
-    private val sheen = Biquad()
-    private var twoMic = false
-    private var lastParams: FloatArray? = null
     private val air = Biquad()
 
     // Breath detector: spectral flatness of 2-9 kHz on 512-sample blocks.
@@ -187,16 +175,8 @@ class Dsp(private val sr: Double) {
         set(DEFAULTS)
     }
 
-    /** Two-mic mode: tone correction for the 2-mic capture. */
-    fun setTwoMic(on: Boolean) {
-        twoMic = on
-        lastParams?.let { set(it) }
-    }
-
     fun set(p: FloatArray) {
         if (p.size < 6) return
-        lastParams = p.copyOf()
-        val sexy = if (p.size > 9) (p[9] / 100f).toDouble().coerceIn(0.0, 1.0) else 0.6
         inGain = dbToLin(p[0].toDouble())
         // Closed-loop match from the Poco call-path test (VoiceLift ON) vs the Samsung.
         hp.highPass(35.0, 0.707, sr)
@@ -209,15 +189,9 @@ class Dsp(private val sr: Double) {
         sizzle.peak(6500.0, -10.0, 1.4, sr)    // the call path adds hiss here
         clarity.peak(2800.0, p[2].toDouble(), 0.7, sr)
         air.highShelf(7000.0, p[3].toDouble(), sr)
-        tmBoom.peak(110.0, if (twoMic) -5.0 else 0.0, 1.2, sr)
-        tmMid.peak(900.0, if (twoMic) 4.0 else 0.0, 1.2, sr)
-        tmHarsh.peak(2000.0, if (twoMic) -5.0 else 0.0, 1.6, sr)
-        tmAir.peak(6500.0, if (twoMic) 3.0 else 0.0, 0.9, sr)
-        silk.peak(2800.0, -2.0 * sexy / 0.6, 1.2, sr)
-        sheen.peak(8000.0, 1.5 * sexy / 0.6, 1.0, sr)
         breathBoostDb = if (p.size > 7) p[7].toDouble() else 9.0
-        
-        val lift = ((p[4] + 10f * sexy.toFloat()) / 100f).toDouble().coerceIn(0.0, 1.0)
+
+        val lift = (p[4] / 100f).toDouble().coerceIn(0.0, 1.0)
         thrDb = -18.0 - 22.0 * lift
         val ratio = 1.0 + 3.0 * lift
         slope = 1.0 - 1.0 / ratio
@@ -243,14 +217,6 @@ class Dsp(private val sr: Double) {
             x = sizzle.process(x)
             x = clarity.process(x)
             x = air.process(x)
-            if (twoMic) {
-                x = tmBoom.process(x)
-                x = tmMid.process(x)
-                x = tmHarsh.process(x)
-                x = tmAir.process(x)
-            }
-            x = silk.process(x)
-            x = sheen.process(x)
             x *= TRIM
 
             val side = sideLp.process(sideHp.process(x))
@@ -393,8 +359,9 @@ class Dsp(private val sr: Double) {
     }
 
     companion object {
-        /** in, depth, clarity, air, lift, out, cut, breath, focus (used by NearField), sexy */
-        val DEFAULTS = floatArrayOf(0f, 28f, 0f, 2f, 30f, 0f, 50f, 9f, 80f, 60f)
+        /** in, depth, clarity, air, lift, out, cut: tuned from the owner's recordings. */
+        /** in, depth, clarity, air, lift, out, cut, breath */
+        val DEFAULTS = floatArrayOf(0f, 28f, 0f, 2f, 30f, 0f, 50f, 9f)
         private const val TRIM = 0.7079457843841379 // -3 dB headroom for the bass
         private const val LN_TO_DB = 8.685889638065035 // 20 / ln(10)
         fun dbToLin(db: Double): Double = exp(db * 0.11512925464970229) // ln(10)/20
