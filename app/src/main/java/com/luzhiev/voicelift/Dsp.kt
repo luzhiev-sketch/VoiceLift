@@ -361,7 +361,7 @@ class Dsp(private val sr: Double) {
     companion object {
         /** in, depth, clarity, air, lift, out, cut: tuned from the owner's recordings. */
         /** in, depth, clarity, air, lift, out, cut, breath */
-        val DEFAULTS = floatArrayOf(0f, 28f, 0f, 2f, 30f, 0f, 50f, 9f)
+        val DEFAULTS = floatArrayOf(0f, 28f, 0f, 2f, 30f, 0f, 50f, 9f, 18f) // [8] = AI removal limit dB
         private const val TRIM = 0.7079457843841379 // -3 dB headroom for the bass
         private const val LN_TO_DB = 8.685889638065035 // 20 / ln(10)
         fun dbToLin(db: Double): Double = exp(db * 0.11512925464970229) // ln(10)/20

@@ -68,6 +68,7 @@ class VoiceService : IVoiceService.Stub {
     @Volatile private var blocks = 0L
     @Volatile private var silentBlocks = 0L
     @Volatile private var errors = 0L
+    @Volatile private var ai: AiDenoise? = null
 
     private fun log(msg: String) {
         synchronized(logLines) {
@@ -166,6 +167,16 @@ class VoiceService : IVoiceService.Stub {
             }
         }
 
+        if ((f and Flags.AI) != 0 && (f and Flags.TONE) == 0) {
+            try {
+                ai = AiDenoise(base, aiStrength(params)) { log(it) }
+                log("AI removal: loading model…")
+            } catch (t: Throwable) {
+                ai = null
+                log("AI removal unavailable: ${t.msg()}")
+            }
+        }
+
         running = true
         worker = Thread({ loop() }, "VoiceLift-DSP").also { it.start() }
         log("RUNNING. Call apps now hear VoiceLift.")
@@ -234,6 +245,7 @@ class VoiceService : IVoiceService.Stub {
             sb.append("● RUNNING").append(if ((flags and Flags.TONE) != 0) "  (test tone)" else "").append('\n')
             sb.append(String.format(Locale.US, "in %.0f dB   out %.0f dB\n", inDb, outDb))
             sb.append("blocks $blocks   silent $silentBlocks   errors $errors\n")
+            ai?.let { sb.append(if (it.ready) "AI removal: on\n" else "AI removal: loading…\n") }
         } else {
             sb.append("○ stopped\n")
         }
@@ -402,6 +414,7 @@ class VoiceService : IVoiceService.Stub {
                 if (ver != paramsVersion) {
                     ver = paramsVersion
                     dsp.set(params)
+                    ai?.setStrength(aiStrength(params))
                 }
                 val got: Int
                 if (tone) {
@@ -444,7 +457,18 @@ class VoiceService : IVoiceService.Stub {
 
                 inDb = levelDb(buf, got)
                 if (inDb < -90f) silentBlocks++
-                if (!tone) dsp.process(buf, got)
+                if (!tone) {
+                    val a = ai
+                    if (a != null) {
+                        try {
+                            a.process(buf, got)
+                        } catch (t: Throwable) {
+                            ai = null
+                            log("AI removal stopped: ${t.msg()}")
+                        }
+                    }
+                    dsp.process(buf, got)
+                }
                 outDb = levelDb(buf, got)
 
                 for (i in 0 until got) {
@@ -476,6 +500,8 @@ class VoiceService : IVoiceService.Stub {
 
     // ── Teardown ────────────────────────────────────────────────────────────
 
+    private fun aiStrength(p: FloatArray): Float = if (p.size > 8) p[8] else Dsp.DEFAULTS[8]
+
     private fun stopInternal() {
         running = false
         worker?.let {
@@ -490,6 +516,8 @@ class VoiceService : IVoiceService.Stub {
             it.release()
         }
         record = null
+        ai?.release()
+        ai = null
         track?.let {
             try { it.stop() } catch (_: Throwable) {}
             it.release()
