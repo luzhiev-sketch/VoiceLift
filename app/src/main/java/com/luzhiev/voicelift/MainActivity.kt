@@ -618,6 +618,6 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        private const val PRESET_VERSION = 4
+        private const val PRESET_VERSION = 5
     }
 }

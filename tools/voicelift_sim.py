@@ -9,8 +9,8 @@ L = 8.685889638065035
 
 def eq(x, sr, depth, clarity, air):
     y = x
-    for kind, f, g, q in [("hp", 35, 0, 0.707), ("peak", 70, depth, 1.8), ("peak", 125, -9, 1.4), ("peak", 500, 3, 1.4),
-                          ("peak", 1150, -9, 1.4), ("peak", 2600, 7, 0.9), ("peak", 6500, -9, 1.4),
+    for kind, f, g, q in [("hp", 35, 0, 0.707), ("peak", 70, depth, 1.8), ("peak", 80, depth * 5 / 28, 3.0), ("peak", 120, -12, 1.2), ("peak", 500, 3, 1.4),
+                          ("peak", 1150, -9, 1.4), ("peak", 2600, 4, 0.9), ("peak", 6500, -10, 1.4),
                           ("peak", 2800, clarity, 0.7), ("high", 7000, air, 0.707)]:
         b, a = biquad(kind, f, sr, g, q); y = lfilter(b, a, y)
     return y

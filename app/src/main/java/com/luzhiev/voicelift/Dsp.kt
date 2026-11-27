@@ -80,8 +80,8 @@ class Biquad {
  * Voice chain, tuned on the owner's recordings (Samsung = target).
  *
  *  - EQ: closed-loop match of the Poco call path (self-test with VoiceLift ON)
- *    to the Samsung: predicted within ~±4 dB from 62 Hz to 12.7 kHz except a
- *    few dB short right around 79 Hz. Depth = his ~72 Hz fundamental.
+ *    to the Samsung, averaged over two build-7 takes: within ~±4.5 dB from
+ *    62 Hz to 12.7 kHz. Depth = his ~72 Hz fundamental.
  *  - Breath: 512-sample FFT blocks; a block whose 2-9 kHz band is noise-like
  *    (spectral flatness > 0.12, birds/tones are < 0.08), 8 dB over its own
  *    floor, while the voice band is quiet, counts as a breath. Breaths keep
@@ -101,6 +101,7 @@ class Dsp(private val sr: Double) {
     // EQ
     private val hp = Biquad()
     private val fundamental = Biquad()
+    private val fundamental2 = Biquad()
     private val boom = Biquad()
     private val warmth = Biquad()
     private val nasal = Biquad()
@@ -180,14 +181,15 @@ class Dsp(private val sr: Double) {
         // Closed-loop match from the Poco call-path test (VoiceLift ON) vs the Samsung.
         hp.highPass(35.0, 0.707, sr)
         fundamental.peak(70.0, p[1].toDouble(), 1.8, sr)
-        boom.peak(125.0, -9.0, 1.4, sr)
+        fundamental2.peak(80.0, p[1].toDouble() * 5.0 / 28.0, 3.0, sr)
+        boom.peak(120.0, -12.0, 1.2, sr)
         warmth.peak(500.0, 3.0, 1.4, sr)
         nasal.peak(1150.0, -9.0, 1.4, sr)
-        presence.peak(2600.0, 7.0, 0.9, sr)   // breathy air the call path loses (2-3 kHz)
-        sizzle.peak(6500.0, -9.0, 1.4, sr)    // the call path adds hiss here
+        presence.peak(2600.0, 4.0, 0.9, sr)   // breathy air the call path loses (2-3 kHz)
+        sizzle.peak(6500.0, -10.0, 1.4, sr)    // the call path adds hiss here
         clarity.peak(2800.0, p[2].toDouble(), 0.7, sr)
         air.highShelf(7000.0, p[3].toDouble(), sr)
-        breathBoostDb = if (p.size > 7) p[7].toDouble() else 6.0
+        breathBoostDb = if (p.size > 7) p[7].toDouble() else 9.0
 
         val lift = (p[4] / 100f).toDouble().coerceIn(0.0, 1.0)
         thrDb = -18.0 - 22.0 * lift
@@ -207,6 +209,7 @@ class Dsp(private val sr: Double) {
             var x = buf[i] * inGain
             x = hp.process(x)
             x = fundamental.process(x)
+            x = fundamental2.process(x)
             x = boom.process(x)
             x = warmth.process(x)
             x = nasal.process(x)
@@ -358,7 +361,7 @@ class Dsp(private val sr: Double) {
     companion object {
         /** in, depth, clarity, air, lift, out, cut: tuned from the owner's recordings. */
         /** in, depth, clarity, air, lift, out, cut, breath */
-        val DEFAULTS = floatArrayOf(0f, 28f, 0f, 0f, 30f, 0f, 50f, 6f)
+        val DEFAULTS = floatArrayOf(0f, 28f, 0f, 2f, 30f, 0f, 50f, 9f)
         private const val TRIM = 0.7079457843841379 // -3 dB headroom for the bass
         private const val LN_TO_DB = 8.685889638065035 // 20 / ln(10)
         fun dbToLin(db: Double): Double = exp(db * 0.11512925464970229) // ln(10)/20
