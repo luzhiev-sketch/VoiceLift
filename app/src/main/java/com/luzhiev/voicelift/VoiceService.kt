@@ -68,6 +68,8 @@ class VoiceService : IVoiceService.Stub {
     @Volatile private var blocks = 0L
     @Volatile private var silentBlocks = 0L
     @Volatile private var errors = 0L
+    @Volatile private var bypass: FilterBypass? = null
+    @Volatile private var bypassThread: Thread? = null
     @Volatile private var stereo = false
     @Volatile private var near: NearField? = null
 
@@ -175,6 +177,22 @@ class VoiceService : IVoiceService.Stub {
 
         running = true
         worker = Thread({ loop() }, "VoiceLift-DSP").also { it.start() }
+        if ((f and Flags.BYPASS_FILTER) != 0) {
+            val b = FilterBypass(am) { log(it) }
+            bypass = b
+            log("phone filter bypass: on (watching call recordings)")
+            bypassThread = Thread({
+                while (running) {
+                    try {
+                        b.poll()
+                    } catch (t: Throwable) {
+                        log("bypass: ${t.msg()}")
+                    }
+                    SystemClock.sleep(700)
+                }
+                b.releaseAll()
+            }, "VoiceLift-bypass").also { it.start() }
+        }
         log("RUNNING. Call apps now hear VoiceLift.")
         return status()
     }
@@ -241,6 +259,7 @@ class VoiceService : IVoiceService.Stub {
             sb.append("● RUNNING").append(if ((flags and Flags.TONE) != 0) "  (test tone)" else "").append('\n')
             sb.append(String.format(Locale.US, "in %.0f dB   out %.0f dB\n", inDb, outDb))
             sb.append("blocks $blocks   silent $silentBlocks   errors $errors\n")
+            bypass?.let { sb.append(it.summary).append('\n') }
             val nf = near
             sb.append(if (stereo && nf != null) nf.describe() else "1 mic (no close-voice focus)").append('\n')
         } else {
@@ -594,6 +613,10 @@ class VoiceService : IVoiceService.Stub {
             it.release()
         }
         record = null
+        bypassThread?.let { runCatching { it.join(1500) } }
+        bypassThread = null
+        bypass?.releaseAll()
+        bypass = null
         stereo = false
         near = null
         track?.let {

@@ -62,6 +62,7 @@ class MainActivity : Activity() {
     private lateinit var rawBox: CheckBox
     private lateinit var bottomBox: CheckBox
     private lateinit var alsoMicBox: CheckBox
+    private lateinit var bypassBox: CheckBox
     private lateinit var testInfo: TextView
     @Volatile private var testBusy = false
     private var testClip: ShortArray? = null
@@ -221,6 +222,7 @@ class MainActivity : Activity() {
         if (rawBox.isChecked) f = f or Flags.RAW
         if (bottomBox.isChecked) f = f or Flags.BOTTOM_MIC
         if (alsoMicBox.isChecked) f = f or Flags.ALSO_MIC
+        if (bypassBox.isChecked) f = f or Flags.BYPASS_FILTER
         return f
     }
 
@@ -521,6 +523,12 @@ class MainActivity : Activity() {
         root.addView(rawBox)
         root.addView(bottomBox)
         root.addView(alsoMicBox)
+        bypassBox = CheckBox(this).apply {
+            text = "EXPERIMENT: switch off the phone's own call filter (noise suppression + auto gain) on calls"
+            isChecked = prefs.getBoolean("bypass", false)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bypass", c).apply() }
+        }
+        root.addView(bypassBox)
         root.addView(TextView(this).apply {
             text = "Checkbox changes apply on the next Start. Sliders apply live."
             textSize = 12f
