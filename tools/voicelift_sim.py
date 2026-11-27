@@ -12,6 +12,10 @@ def biquad(kind, f, sr, gain_db=0.0, q=0.707):
         al = sn / (2 * q)
         b = [(1 + cs) / 2, -(1 + cs), (1 + cs) / 2]
         a = [1 + al, -2 * cs, 1 - al]
+    elif kind == "lp":
+        al = sn / (2 * q)
+        b = [(1 - cs) / 2, 1 - cs, (1 - cs) / 2]
+        a = [1 + al, -2 * cs, 1 - al]
     elif kind == "peak":
         A = 10 ** (gain_db / 40)
         al = sn / (2 * q)
@@ -34,10 +38,20 @@ def biquad(kind, f, sr, gain_db=0.0, q=0.707):
 def process(x, sr, p):
     inp, depth, clarity, air, lift, out, cut = p
     y = x * 10 ** (inp / 20)
-    for kind, f, g, q in [("hp", 45, 0, 0.707), ("low", 120, depth, 0), ("peak", 300, -2.5, 1.0),
+    # Poco -> Samsung match (measured on the owner's recordings): the Poco loses
+    # 20-26 dB at 62-79 Hz (his fundamental), and is ~5 dB hot at 1.25 kHz,
+    # ~3 dB at 2.5 kHz and ~4 dB at 6.3 kHz. Depth = fundamental restore.
+    for kind, f, g, q in [("hp", 35, 0, 0.707), ("peak", 72, depth, 1.8), ("peak", 125, -4.0, 1.4), ("peak", 250, 0.0, 1.0),
+                          ("peak", 1250, -4.0, 1.4), ("high", 3000, -3.0, 0), ("peak", 6300, -3.0, 1.4),
                           ("peak", 2800, clarity, 0.7), ("high", 7000, air, 0)]:
         b, a = biquad(kind, f, sr, g, q if q else 0.707)
         y = lfilter(b, a, y)
+
+    # Sidechain for the background cut: only the voice band (80 Hz - 1 kHz) can open it,
+    # so bird chirps and hiss (2-8 kHz) can't.
+    bs1, as1 = biquad("hp", 80, sr, 0, 0.707)
+    bs2, as2 = biquad("lp", 1000, sr, 0, 0.707)
+    side = lfilter(bs2, as2, lfilter(bs1, as1, y))
 
     lift = min(max(lift / 100, 0), 1)
     thr = -18 - 22 * lift
@@ -47,7 +61,7 @@ def process(x, sr, p):
     outg = 10 ** (out / 20)
     cut = min(max(cut / 100, 0), 1)
     gate_on = cut > 0.001
-    margin = 12 + 4 * cut
+    margin = (float(sys.argv[4]) if len(sys.argv) > 4 else 9) + 4 * cut
     rng = 6 + 30 * cut
 
     atk = np.exp(-1 / (0.004 * sr)); rel = np.exp(-1 / (0.160 * sr))
@@ -58,6 +72,8 @@ def process(x, sr, p):
     L = 8.685889638065035
 
     env = 0.0; genv = 0.0; hold = 0; ggain = 0.0; floor = -60.0
+    venv = 0.0
+    v_atk = np.exp(-1 / (0.002 * sr)); v_rel = np.exp(-1 / (0.030 * sr))
     blk_n = int(0.1 * sr); blk_sum = 0.0; blk_cnt = 0
     ring = [None] * 20  # 2 s of 100 ms block averages
     ring_i = 0; floor_target = -60.0
@@ -67,7 +83,7 @@ def process(x, sr, p):
     for i, v in enumerate(y):
         gm = 1.0
         if gate_on:
-            ga = abs(v)
+            ga = abs(side[i])
             if ga > genv:
                 genv = g_atk * genv + (1 - g_atk) * ga; hold = hold_n
             elif hold > 0:
@@ -89,12 +105,19 @@ def process(x, sr, p):
             c = open_c if target > ggain else close_c
             ggain = c * ggain + (1 - c) * target
             gm = 10 ** (ggain / 20)
+        # Lift only boosts while your voice band is active (fast, no hold), so the
+        # gaps between words (birds, PC) never get the makeup boost.
+        sa = abs(side[i])
+        venv = v_atk * venv + (1 - v_atk) * sa if sa > venv else v_rel * venv + (1 - v_rel) * sa
+        vdb = L * np.log(venv + 1e-9)
+        voice_amt = min(max((vdb - floor - 4) / 8, 0.0), 1.0)
         a_ = abs(v)
         env = atk * env + (1 - atk) * a_ if a_ > env else rel * env + (1 - rel) * a_
         ed = L * np.log(env + 1e-9)
         gdb = makeup
         if ed > thr:
             gdb -= (ed - thr) * slope
+        gdb *= voice_amt  # whole lift stage only acts on your voice; birds/PC pass at unity
         z = v * 10 ** (gdb / 20) * outg * gm
         az = abs(z)
         if az > 0.8:
@@ -106,7 +129,7 @@ def process(x, sr, p):
 
 if __name__ == "__main__":
     src, dst = sys.argv[1], sys.argv[2]
-    params = [float(v) for v in sys.argv[3].split(",")] if len(sys.argv) > 3 else [0, 3, 5, 1, 45, 0, 50]
+    params = [float(v) for v in sys.argv[3].split(",")] if len(sys.argv) > 3 else [0, 10, 0, 0, 45, 0, 50]
     sr, x = wavfile.read(src)
     x = x.astype(np.float64)
     y, gt = process(x, sr, params)

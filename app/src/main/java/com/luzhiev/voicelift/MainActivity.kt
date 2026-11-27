@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
@@ -18,6 +19,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -42,7 +44,7 @@ class MainActivity : Activity() {
 
     private val knobs = listOf(
         Knob("in", "Input gain", -12f, 12f, Dsp.DEFAULTS[0], " dB"),
-        Knob("depth", "Depth (low end)", 0f, 12f, Dsp.DEFAULTS[1], " dB"),
+        Knob("depth", "Depth (restores your low pitch, ~72 Hz)", 0f, 24f, Dsp.DEFAULTS[1], " dB"),
         Knob("clarity", "Clarity / crisp", 0f, 10f, Dsp.DEFAULTS[2], " dB"),
         Knob("air", "Air / breath", 0f, 10f, Dsp.DEFAULTS[3], " dB"),
         Knob("lift", "Lift quiet sounds (kisses)", 0f, 100f, Dsp.DEFAULTS[4], " %"),
@@ -61,6 +63,7 @@ class MainActivity : Activity() {
     private lateinit var testInfo: TextView
     @Volatile private var testBusy = false
     private var testClip: ShortArray? = null
+    private var testWasProcessed = false
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("voicelift", MODE_PRIVATE) }
     private var bindRequested = false
@@ -315,12 +318,13 @@ class MainActivity : Activity() {
         }
         if (testBusy) return
         testBusy = true
-        testInfo.text = "Recording 8 s… talk, kiss, breathe like you would on a call."
+        testInfo.text = "Recording 15 s… talk, kiss, breathe like you would on a call."
+        testWasProcessed = try { service?.status()?.startsWith("● RUNNING") == true } catch (_: Throwable) { false }
         Thread {
             var msg: String
             try {
                 val sr = 48000
-                val total = sr * 8
+                val total = sr * 15
                 val clip = ShortArray(total)
                 val min = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
                 val r = AudioRecord.Builder()
@@ -372,6 +376,39 @@ class MainActivity : Activity() {
             }
             testBusy = false
         }.start()
+    }
+
+    private fun saveTest() {
+        val c = testClip ?: run {
+            testInfo.text = "Record a test first."
+            return
+        }
+        val tag = if (testWasProcessed) "voicelift-ON" else "voicelift-OFF"
+        val name = "test_${java.text.SimpleDateFormat("MMdd_HHmmss", java.util.Locale.US).format(java.util.Date())}_$tag.wav"
+        try {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, "audio/wav")
+                put(MediaStore.Downloads.RELATIVE_PATH, "Download/VoiceLift")
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("could not create file")
+            contentResolver.openOutputStream(uri)?.use { it.write(wav(c, 48000)) }
+                ?: throw IllegalStateException("could not open file")
+            testInfo.text = "Saved Download/VoiceLift/$name"
+        } catch (t: Throwable) {
+            testInfo.text = "Save failed: $t"
+        }
+    }
+
+    private fun wav(c: ShortArray, sr: Int): ByteArray {
+        val dataLen = c.size * 2
+        val b = java.nio.ByteBuffer.allocate(44 + dataLen).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        b.put("RIFF".toByteArray()).putInt(36 + dataLen).put("WAVE".toByteArray())
+        b.put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(1).putInt(sr).putInt(sr * 2).putShort(2).putShort(16)
+        b.put("data".toByteArray()).putInt(dataLen)
+        for (v in c) b.putShort(v)
+        return b.array()
     }
 
     private fun playClip(c: ShortArray) {
@@ -485,18 +522,23 @@ class MainActivity : Activity() {
             setPadding(0, dp(16), 0, 0)
         })
         root.addView(TextView(this).apply {
-            text = "Records 8 s the same way call apps do (phone filter included) and plays it back. " +
-                "With VoiceLift running you hear your processed voice; stop it and test again to compare."
+            text = "Records 15 s the same way call apps do (phone filter included) and plays it back. " +
+                "With VoiceLift running you hear your processed voice; stop it and test again to compare. " +
+                "Save puts the clip in Downloads/VoiceLift so you can send it."
             textSize = 13f
         })
         val testRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         testRow.addView(Button(this).apply {
-            text = "Record 8 s test"
+            text = "Record 15 s"
             setOnClickListener { recordTest() }
         })
         testRow.addView(Button(this).apply {
-            text = "Play again"
+            text = "Play"
             setOnClickListener { replayTest() }
+        })
+        testRow.addView(Button(this).apply {
+            text = "Save"
+            setOnClickListener { saveTest() }
         })
         root.addView(testRow)
         testInfo = TextView(this).apply {
@@ -575,6 +617,6 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        private const val PRESET_VERSION = 2
+        private const val PRESET_VERSION = 3
     }
 }
