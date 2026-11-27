@@ -1,0 +1,379 @@
+package com.luzhiev.voicelift
+
+import android.app.Activity
+import android.content.ComponentName
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.graphics.Typeface
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.TextView
+import rikka.shizuku.Shizuku
+import kotlin.math.roundToInt
+
+class MainActivity : Activity() {
+
+    private data class Knob(
+        val key: String,
+        val label: String,
+        val min: Float,
+        val max: Float,
+        val def: Float,
+        val unit: String,
+    )
+
+    private val knobs = listOf(
+        Knob("in", "Input gain", -12f, 12f, 0f, " dB"),
+        Knob("depth", "Depth (low end)", 0f, 12f, 4f, " dB"),
+        Knob("clarity", "Clarity", 0f, 10f, 3f, " dB"),
+        Knob("air", "Air / breath", 0f, 10f, 2f, " dB"),
+        Knob("lift", "Lift quiet sounds (kisses)", 0f, 100f, 50f, " %"),
+        Knob("out", "Output gain", -12f, 12f, 0f, " dB"),
+    )
+    private val values = FloatArray(knobs.size)
+
+    private var service: IVoiceService? = null
+    private lateinit var shizukuText: TextView
+    private lateinit var statusText: TextView
+    private lateinit var toneBox: CheckBox
+    private lateinit var rawBox: CheckBox
+    private lateinit var bottomBox: CheckBox
+    private val handler = Handler(Looper.getMainLooper())
+    private val prefs by lazy { getSharedPreferences("voicelift", MODE_PRIVATE) }
+    private var bindRequested = false
+
+    private val userServiceArgs by lazy {
+        Shizuku.UserServiceArgs(ComponentName(packageName, VoiceService::class.java.name))
+            .daemon(true)
+            .processNameSuffix("voice")
+            .debuggable(BuildConfig.DEBUG)
+            .version(BuildConfig.VERSION_CODE)
+    }
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            if (binder != null && binder.pingBinder()) {
+                service = IVoiceService.Stub.asInterface(binder)
+                refreshStatus()
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            service = null
+            bindRequested = false
+        }
+    }
+
+    private val binderReceived = Shizuku.OnBinderReceivedListener { runOnUiThread { refreshShizuku() } }
+    private val binderDead = Shizuku.OnBinderDeadListener {
+        runOnUiThread {
+            service = null
+            bindRequested = false
+            refreshShizuku()
+        }
+    }
+    private val permissionResult = Shizuku.OnRequestPermissionResultListener { _, _ ->
+        runOnUiThread { refreshShizuku() }
+    }
+
+    private val poller = object : Runnable {
+        override fun run() {
+            refreshStatus()
+            handler.postDelayed(this, 700)
+        }
+    }
+
+    // ── Lifecycle ───────────────────────────────────────────────────────────
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        for (i in knobs.indices) values[i] = prefs.getFloat(knobs[i].key, knobs[i].def)
+        setContentView(buildUi())
+        Shizuku.addBinderReceivedListenerSticky(binderReceived)
+        Shizuku.addBinderDeadListener(binderDead)
+        Shizuku.addRequestPermissionResultListener(permissionResult)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshShizuku()
+        handler.post(poller)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        handler.removeCallbacks(poller)
+    }
+
+    override fun onDestroy() {
+        Shizuku.removeBinderReceivedListener(binderReceived)
+        Shizuku.removeBinderDeadListener(binderDead)
+        Shizuku.removeRequestPermissionResultListener(permissionResult)
+        super.onDestroy()
+    }
+
+    // ── Shizuku ─────────────────────────────────────────────────────────────
+
+    private fun shizukuReady(): Boolean = try {
+        Shizuku.pingBinder() && !Shizuku.isPreV11() &&
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun refreshShizuku() {
+        val text = try {
+            when {
+                !Shizuku.pingBinder() -> "Shizuku: not running. Open Shizuku and start it."
+                Shizuku.isPreV11() -> "Shizuku: too old, update it."
+                Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED -> "Shizuku: tap 'Grant Shizuku'."
+                else -> {
+                    val uid = Shizuku.getUid()
+                    "Shizuku: ready (" + (if (uid == 0) "root" else if (uid == 2000) "adb shell" else "uid $uid") + ")" +
+                        (if (service != null) " · engine connected" else " · connecting engine…")
+                }
+            }
+        } catch (t: Throwable) {
+            "Shizuku error: ${t.message}"
+        }
+        shizukuText.text = text
+        if (shizukuReady() && service == null) bindEngine()
+    }
+
+    private fun bindEngine() {
+        if (bindRequested) return
+        bindRequested = true
+        try {
+            Shizuku.bindUserService(userServiceArgs, connection)
+        } catch (t: Throwable) {
+            bindRequested = false
+            statusText.text = "Could not start engine: $t"
+        }
+    }
+
+    private fun grant() {
+        try {
+            if (!Shizuku.pingBinder()) {
+                statusText.text = "Shizuku isn't running yet."
+                return
+            }
+            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                Shizuku.requestPermission(1)
+            } else {
+                refreshShizuku()
+            }
+        } catch (t: Throwable) {
+            statusText.text = "Grant failed: $t"
+        }
+    }
+
+    // ── Engine control ──────────────────────────────────────────────────────
+
+    private fun flags(): Int {
+        var f = 0
+        if (toneBox.isChecked) f = f or Flags.TONE
+        if (rawBox.isChecked) f = f or Flags.RAW
+        if (bottomBox.isChecked) f = f or Flags.BOTTOM_MIC
+        return f
+    }
+
+    private fun startEngine() {
+        val s = service
+        if (s == null) {
+            statusText.text = "Engine not connected yet. Make sure Shizuku is running and granted."
+            refreshShizuku()
+            return
+        }
+        statusText.text = "Starting…"
+        val p = values.copyOf()
+        val f = flags()
+        Thread {
+            val r = try {
+                s.start(p, f)
+            } catch (t: Throwable) {
+                "Start error: $t"
+            }
+            runOnUiThread { statusText.text = r }
+        }.start()
+    }
+
+    private fun stopEngine() {
+        val s = service ?: return
+        Thread {
+            try {
+                s.stop()
+            } catch (_: Throwable) {
+            }
+            runOnUiThread { refreshStatus() }
+        }.start()
+    }
+
+    private fun pushParams() {
+        val s = service ?: return
+        try {
+            s.setParams(values.copyOf())
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun refreshStatus() {
+        val s = service ?: return
+        try {
+            statusText.text = s.status()
+        } catch (t: Throwable) {
+            statusText.text = "Engine disconnected: $t"
+            service = null
+            bindRequested = false
+        }
+    }
+
+    // ── UI ──────────────────────────────────────────────────────────────────
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
+
+    private fun buildUi(): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(32))
+        }
+
+        root.addView(TextView(this).apply {
+            text = "VoiceLift"
+            textSize = 26f
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        root.addView(TextView(this).apply {
+            text = "Makes call apps hear a fuller version of your voice.\n\n" +
+                "First test: tick 'Test tone', tap Start, then call your other phone on Discord or Messenger. " +
+                "If the other phone hears a hum instead of you, routing works. " +
+                "Then untick it and tap Start again for your real voice.\n\n" +
+                "Use earpiece mode (not speaker) so the other person doesn't hear an echo."
+            textSize = 14f
+            setPadding(0, dp(6), 0, dp(12))
+        })
+
+        shizukuText = TextView(this).apply { textSize = 14f }
+        root.addView(shizukuText)
+
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        buttons.addView(Button(this).apply {
+            text = "Grant Shizuku"
+            setOnClickListener { grant() }
+        })
+        buttons.addView(Button(this).apply {
+            text = "Start"
+            setOnClickListener { startEngine() }
+        })
+        buttons.addView(Button(this).apply {
+            text = "Stop"
+            setOnClickListener { stopEngine() }
+        })
+        root.addView(buttons)
+
+        toneBox = CheckBox(this).apply {
+            text = "Test tone (check routing, no mic)"
+            isChecked = prefs.getBoolean("tone", false)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("tone", c).apply() }
+        }
+        rawBox = CheckBox(this).apply {
+            text = "Raw mic (skip the phone's filter on our side)"
+            isChecked = prefs.getBoolean("raw", true)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("raw", c).apply() }
+        }
+        bottomBox = CheckBox(this).apply {
+            text = "Bottom mic (next to the charging port)"
+            isChecked = prefs.getBoolean("bottom", true)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bottom", c).apply() }
+        }
+        root.addView(toneBox)
+        root.addView(rawBox)
+        root.addView(bottomBox)
+        root.addView(TextView(this).apply {
+            text = "Checkbox changes apply on the next Start. Sliders apply live."
+            textSize = 12f
+            setPadding(0, 0, 0, dp(10))
+        })
+
+        for (i in knobs.indices) addSlider(root, i)
+
+        root.addView(Button(this).apply {
+            text = "Reset sliders"
+            setOnClickListener {
+                for (i in knobs.indices) values[i] = knobs[i].def
+                saveValues()
+                pushParams()
+                setContentView(buildUi())
+                refreshShizuku()
+            }
+        })
+
+        statusText = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+            setTextIsSelectable(true)
+            setPadding(0, dp(14), 0, 0)
+            text = "Status will show here."
+        }
+        root.addView(statusText)
+
+        return ScrollView(this).apply {
+            addView(
+                root,
+                ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
+        }
+    }
+
+    private fun addSlider(root: LinearLayout, i: Int) {
+        val k = knobs[i]
+        val steps = ((k.max - k.min) * 2).roundToInt() // 0.5 steps
+        val label = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, dp(6), 0, 0)
+        }
+        fun show() {
+            label.text = "${k.label}: ${fmt(values[i])}${k.unit}"
+        }
+        show()
+        val bar = SeekBar(this).apply {
+            max = steps
+            progress = ((values[i] - k.min) * 2).roundToInt().coerceIn(0, steps)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    values[i] = k.min + p / 2f
+                    show()
+                    if (fromUser) pushParams()
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    saveValues()
+                }
+            })
+        }
+        root.addView(label)
+        root.addView(bar)
+    }
+
+    private fun fmt(v: Float): String =
+        if (v == v.roundToInt().toFloat()) v.roundToInt().toString() else String.format("%.1f", v)
+
+    private fun saveValues() {
+        val e = prefs.edit()
+        for (i in knobs.indices) e.putFloat(knobs[i].key, values[i])
+        e.apply()
+    }
+}

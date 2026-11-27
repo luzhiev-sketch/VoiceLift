@@ -1,0 +1,19 @@
+package com.luzhiev.voicelift;
+
+interface IVoiceService {
+    // Called by Shizuku when the service is unbound with remove=true.
+    void destroy() = 16777114;
+
+    void exit() = 1;
+
+    // Registers the audio policy, opens the injection track and (unless test tone)
+    // the raw mic, then starts the DSP thread. Returns the status text.
+    String start(in float[] params, int flags) = 2;
+
+    void stop() = 3;
+
+    // Live slider updates while running.
+    void setParams(in float[] params) = 4;
+
+    String status() = 5;
+}

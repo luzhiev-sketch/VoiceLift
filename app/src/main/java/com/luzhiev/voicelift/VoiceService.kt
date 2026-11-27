@@ -1,0 +1,435 @@
+package com.luzhiev.voicelift
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.Process
+import android.os.SystemClock
+import org.lsposed.hiddenapibypass.HiddenApiBypass
+import java.lang.reflect.InvocationTargetException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * Runs inside Shizuku's process (adb shell uid 2000), which holds
+ * MODIFY_AUDIO_ROUTING. It registers an AudioPolicy "injection" mix: every app
+ * that records with the VOICE_COMMUNICATION preset (Messenger, Discord,
+ * WhatsApp...) gets its "mic" from our track instead of the hardware mic.
+ * We capture the real mic raw, run the voice DSP, and write it into that track.
+ */
+class VoiceService : IVoiceService.Stub {
+
+    private val baseCtx: Context?
+
+    constructor() : super() {
+        baseCtx = null
+    }
+
+    constructor(context: Context) : super() {
+        baseCtx = context
+    }
+
+    private val logLines = ArrayDeque<String>()
+    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    @Volatile private var running = false
+    private var worker: Thread? = null
+    private var policy: Any? = null
+    private var mix: Any? = null
+    private var track: AudioTrack? = null
+    private var record: AudioRecord? = null
+    private var audio: AudioManager? = null
+
+    @Volatile private var params = FloatArray(6)
+    @Volatile private var paramsVersion = 0
+    @Volatile private var flags = 0
+    @Volatile private var inDb = -120f
+    @Volatile private var outDb = -120f
+    @Volatile private var blocks = 0L
+    @Volatile private var silentBlocks = 0L
+    @Volatile private var errors = 0L
+
+    private fun log(msg: String) {
+        synchronized(logLines) {
+            logLines.addLast("${timeFmt.format(Date())} $msg")
+            while (logLines.size > 40) logLines.removeFirst()
+        }
+    }
+
+    private fun Throwable.msg(): String {
+        var t: Throwable = this
+        while (true) {
+            val next = if (t is InvocationTargetException) t.targetException else t.cause
+            if (next == null || next === t) break
+            t = next
+        }
+        return "${t.javaClass.simpleName}: ${t.message}"
+    }
+
+    // ── AIDL ────────────────────────────────────────────────────────────────
+
+    override fun destroy() {
+        stopInternal()
+        System.exit(0)
+    }
+
+    override fun exit() {
+        destroy()
+    }
+
+    override fun start(p: FloatArray?, f: Int): String {
+        stopInternal()
+        if (p != null && p.size >= 6) params = p.copyOf()
+        paramsVersion++
+        flags = f
+        blocks = 0; silentBlocks = 0; errors = 0
+        log("start uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT} flags=$f")
+
+        try {
+            HiddenApiBypass.addHiddenApiExemptions("")
+        } catch (t: Throwable) {
+            log("hidden api bypass: ${t.msg()}")
+        }
+
+        val base = baseCtx
+        if (base == null) {
+            log("ERROR: Shizuku gave no Context (Shizuku too old?)")
+            return status()
+        }
+        val ctx = try {
+            base.createPackageContext("com.android.shell", 0)
+        } catch (t: Throwable) {
+            log("shell context failed: ${t.msg()}")
+            base
+        }
+        log("context pkg=${ctx.opPackageName}")
+        val am = ctx.getSystemService(AudioManager::class.java)
+        if (am == null) {
+            log("ERROR: no AudioManager")
+            return status()
+        }
+        audio = am
+
+        try {
+            registerPolicy(ctx, am)
+        } catch (t: Throwable) {
+            log("POLICY FAILED: ${t.msg()}")
+            cleanupPolicy()
+            return status()
+        }
+
+        try {
+            openTrack()
+        } catch (t: Throwable) {
+            log("INJECT TRACK FAILED: ${t.msg()}")
+            stopInternal()
+            return status()
+        }
+
+        if ((f and Flags.TONE) == 0) {
+            try {
+                openRecord(ctx, am)
+            } catch (t: Throwable) {
+                log("MIC CAPTURE FAILED: ${t.msg()}")
+                stopInternal()
+                return status()
+            }
+        } else {
+            log("test tone mode: injecting a hum, mic not used")
+        }
+
+        running = true
+        worker = Thread({ loop() }, "VoiceLift-DSP").also { it.start() }
+        log("RUNNING. Call apps now hear VoiceLift.")
+        return status()
+    }
+
+    override fun stop() {
+        stopInternal()
+        log("stopped, normal mic restored")
+    }
+
+    override fun setParams(p: FloatArray?) {
+        if (p != null && p.size >= 6) {
+            params = p.copyOf()
+            paramsVersion++
+        }
+    }
+
+    override fun status(): String {
+        val sb = StringBuilder()
+        if (running) {
+            sb.append("● RUNNING").append(if ((flags and Flags.TONE) != 0) "  (test tone)" else "").append('\n')
+            sb.append(String.format(Locale.US, "in %.0f dB   out %.0f dB\n", inDb, outDb))
+            sb.append("blocks $blocks   silent $silentBlocks   errors $errors\n")
+        } else {
+            sb.append("○ stopped\n")
+        }
+        sb.append("──────────\n")
+        synchronized(logLines) {
+            for (l in logLines) sb.append(l).append('\n')
+        }
+        return sb.toString()
+    }
+
+    // ── Setup ───────────────────────────────────────────────────────────────
+
+    private fun registerPolicy(ctx: Context, am: AudioManager) {
+        // Rule: match every recorder using the VOICE_COMMUNICATION preset.
+        val attrB = AudioAttributes.Builder()
+        AudioAttributes.Builder::class.java
+            .getMethod("setCapturePreset", Int::class.javaPrimitiveType)
+            .invoke(attrB, MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+        val attr = attrB.build()
+
+        val ruleCls = Class.forName("android.media.audiopolicy.AudioMixingRule")
+        val ruleBCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+        val ruleB = ruleBCls.getConstructor().newInstance()
+        ruleBCls.getMethod("addMixRule", Int::class.javaPrimitiveType, Any::class.java)
+            .invoke(ruleB, RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET, attr)
+        val rule = ruleBCls.getMethod("build").invoke(ruleB)
+
+        val mixCls = Class.forName("android.media.audiopolicy.AudioMix")
+        val mixBCls = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+        val mixB = mixBCls.getConstructor(ruleCls).newInstance(rule)
+        mixBCls.getMethod("setFormat", AudioFormat::class.java).invoke(mixB, mixFormat())
+        mixBCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mixB, ROUTE_FLAG_LOOP_BACK)
+        val m = mixBCls.getMethod("build").invoke(mixB)
+
+        val polCls = Class.forName("android.media.audiopolicy.AudioPolicy")
+        val polBCls = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+        val polB = polBCls.getConstructor(Context::class.java).newInstance(ctx)
+        polBCls.getMethod("addMix", mixCls).invoke(polB, m)
+        val pol = polBCls.getMethod("build").invoke(polB)
+
+        val res = AudioManager::class.java.getMethod("registerAudioPolicy", polCls).invoke(am, pol) as Int
+        log("registerAudioPolicy -> $res")
+        if (res != 0) throw IllegalStateException("registerAudioPolicy returned $res (no MODIFY_AUDIO_ROUTING?)")
+        policy = pol
+        mix = m
+        try {
+            log("mix address=${mixCls.getMethod("getRegistration").invoke(m)}")
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun mixFormat(): AudioFormat = AudioFormat.Builder()
+        .setSampleRate(SR)
+        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+        // 0xC is valid both as an output (FL|FR) and input (L|R) mask.
+        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+        .build()
+
+    private fun openTrack() {
+        val pol = policy ?: throw IllegalStateException("no policy")
+        val m = mix ?: throw IllegalStateException("no mix")
+        val mixCls = Class.forName("android.media.audiopolicy.AudioMix")
+        val t = try {
+            pol.javaClass.getMethod("createAudioTrackSource", mixCls).invoke(pol, m) as AudioTrack
+        } catch (e: Throwable) {
+            log("createAudioTrackSource failed: ${e.msg()}, trying manual track")
+            manualTrack(m)
+        }
+        if (t.state != AudioTrack.STATE_INITIALIZED) {
+            t.release()
+            throw IllegalStateException("inject track not initialized")
+        }
+        t.play()
+        track = t
+        log("inject track ok ${t.sampleRate} Hz, ${t.channelCount} ch")
+    }
+
+    private fun manualTrack(m: Any): AudioTrack {
+        val reg = m.javaClass.getMethod("getRegistration").invoke(m) as String
+        val ab = AudioAttributes.Builder()
+        AudioAttributes.Builder::class.java.getMethod("setUsage", Int::class.javaPrimitiveType)
+            .invoke(ab, USAGE_VIRTUAL_SOURCE)
+        val addTag = AudioAttributes.Builder::class.java.getMethod("addTag", String::class.java)
+        addTag.invoke(ab, "addr=$reg")
+        addTag.invoke(ab, "fixedVolume")
+        val fmt = mixFormat()
+        val min = AudioTrack.getMinBufferSize(SR, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+        return AudioTrack.Builder()
+            .setAudioAttributes(ab.build())
+            .setAudioFormat(fmt)
+            .setBufferSizeInBytes(max(min, SR / 10 * 4))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openRecord(ctx: Context, am: AudioManager) {
+        val unprocessedOk = am.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
+        val raw = (flags and Flags.RAW) != 0 && unprocessedOk
+        val src = if (raw) MediaRecorder.AudioSource.UNPROCESSED else MediaRecorder.AudioSource.MIC
+        val fmt = AudioFormat.Builder()
+            .setSampleRate(SR)
+            .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .build()
+        val min = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT)
+        val r = AudioRecord.Builder()
+            .setContext(ctx)
+            .setAudioSource(src)
+            .setAudioFormat(fmt)
+            .setBufferSizeInBytes(max(min, SR / 5 * 4))
+            .build()
+        if (r.state != AudioRecord.STATE_INITIALIZED) {
+            r.release()
+            throw IllegalStateException("AudioRecord not initialized (mic permission for shell?)")
+        }
+        if ((flags and Flags.BOTTOM_MIC) != 0) {
+            val bottom = am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC && it.address == "bottom"
+            }
+            if (bottom != null) {
+                r.setPreferredDevice(bottom)
+                log("using bottom mic")
+            } else {
+                log("bottom mic not found, using default")
+            }
+        }
+        r.startRecording()
+        if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            r.release()
+            throw IllegalStateException("mic did not start recording")
+        }
+        record = r
+        log("mic ok, source=${if (raw) "UNPROCESSED" else "MIC"} (unprocessed supported=$unprocessedOk)")
+    }
+
+    // ── Audio loop ──────────────────────────────────────────────────────────
+
+    private fun loop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        } catch (_: Throwable) {
+        }
+        val dsp = Dsp(SR.toDouble())
+        var ver = -1
+        val n = 480 // 10 ms
+        val buf = FloatArray(n)
+        val out = ShortArray(n * 2)
+        val tone = (flags and Flags.TONE) != 0
+        var phase = 0.0
+        val step = 2.0 * PI * 220.0 / SR
+
+        while (running) {
+            try {
+                if (ver != paramsVersion) {
+                    ver = paramsVersion
+                    dsp.set(params)
+                }
+                val got: Int
+                if (tone) {
+                    for (i in 0 until n) {
+                        buf[i] = (0.25 * sin(phase) + 0.1 * sin(2 * phase)).toFloat()
+                        phase += step
+                        if (phase > 2 * PI) phase -= 2 * PI
+                    }
+                    got = n
+                } else {
+                    got = record?.read(buf, 0, n, AudioRecord.READ_BLOCKING) ?: -1
+                    if (got <= 0) {
+                        errors++
+                        if (errors % 50 == 1L) log("mic read error $got")
+                        SystemClock.sleep(10)
+                        continue
+                    }
+                }
+
+                inDb = levelDb(buf, got)
+                if (inDb < -90f) silentBlocks++
+                if (!tone) dsp.process(buf, got)
+                outDb = levelDb(buf, got)
+
+                for (i in 0 until got) {
+                    val v = (buf[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                    out[2 * i] = v
+                    out[2 * i + 1] = v
+                }
+                val w = track?.write(out, 0, got * 2) ?: -1
+                if (w < 0) {
+                    errors++
+                    if (errors % 50 == 1L) log("inject write error $w")
+                    SystemClock.sleep(10)
+                }
+                blocks++
+            } catch (t: Throwable) {
+                errors++
+                if (errors % 50 == 1L) log("loop error: ${t.msg()}")
+                SystemClock.sleep(20)
+            }
+        }
+    }
+
+    private fun levelDb(b: FloatArray, n: Int): Float {
+        var s = 0.0
+        for (i in 0 until n) s += b[i] * b[i]
+        val rms = sqrt(s / max(1, n))
+        return if (rms <= 1e-6) -120f else (20.0 * log10(rms)).toFloat()
+    }
+
+    // ── Teardown ────────────────────────────────────────────────────────────
+
+    private fun stopInternal() {
+        running = false
+        worker?.let {
+            try {
+                it.join(500)
+            } catch (_: Throwable) {
+            }
+        }
+        worker = null
+        record?.let {
+            try { it.stop() } catch (_: Throwable) {}
+            it.release()
+        }
+        record = null
+        track?.let {
+            try { it.stop() } catch (_: Throwable) {}
+            it.release()
+        }
+        track = null
+        cleanupPolicy()
+    }
+
+    private fun cleanupPolicy() {
+        val pol = policy ?: return
+        val am = audio
+        val polCls = pol.javaClass
+        try {
+            AudioManager::class.java.getMethod("unregisterAudioPolicy", polCls).invoke(am, pol)
+            log("policy removed")
+        } catch (t: Throwable) {
+            try {
+                AudioManager::class.java.getMethod("unregisterAudioPolicyAsync", polCls).invoke(am, pol)
+                log("policy removed (async)")
+            } catch (t2: Throwable) {
+                log("unregister failed: ${t2.msg()}")
+            }
+        }
+        policy = null
+        mix = null
+    }
+
+    companion object {
+        private const val SR = 48000
+        private const val RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET = 2 // 0x1 shl 1
+        private const val ROUTE_FLAG_LOOP_BACK = 2 // 0x1 shl 1
+        private const val USAGE_VIRTUAL_SOURCE = 15
+    }
+}
