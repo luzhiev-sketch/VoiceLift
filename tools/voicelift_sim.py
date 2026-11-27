@@ -11,8 +11,8 @@ def eq(x, sr, depth, clarity, air, sexy=0.0, two_mic=False):
     y = x
     extra = []
     if two_mic:   # the 2-mic capture is boomier and darker than the 1-mic one (measured, build 10)
-        extra += [("peak", 110, -5, 1.2), ("peak", 900, 4, 1.2), ("peak", 2000, -5, 1.6), ("peak", 6500, 5, 0.9)]
-    extra += [("peak", 2800, -2 * sexy / 0.6, 1.2), ("peak", 8000, 3 * sexy / 0.6, 1.0)]
+        extra += [("peak", 110, -5, 1.2), ("peak", 900, 4, 1.2), ("peak", 2000, -5, 1.6), ("peak", 6500, 3, 0.9)]
+    extra += [("peak", 2800, -2 * sexy / 0.6, 1.2), ("peak", 8000, 1.5 * sexy / 0.6, 1.0)]
     for kind, f, g, q in [("hp", 35, 0, 0.707), ("peak", 70, depth, 1.8), ("peak", 80, depth * 5 / 28, 3.0), ("peak", 120, -12, 1.2), ("peak", 500, 3, 1.4),
                           ("peak", 1150, -9, 1.4), ("peak", 2600, 4, 0.9), ("peak", 6500, -10, 1.4),
                           ("peak", 2800, clarity, 0.7), ("high", 7000, air, 0.707)] + extra:
@@ -24,17 +24,17 @@ def process(x, sr, p, flat_thr=0.12, rel_c=0.0003, trace=False, two_mic=False):
     inp, depth, clarity, air, lift, out, cut, breath_db, _focus, sexy = p[:10]
     sexy = min(max(sexy / 100, 0), 1)
     y = eq(x * 10 ** (inp / 20), sr, depth, clarity, air, sexy, two_mic) * 10 ** (-3 / 20)
-    breath_db += 3 * sexy
-    lift += 25 * sexy
+    breath_db += 0 * sexy
+    lift += 10 * sexy
     b1, a1 = biquad("hp", 80, sr, 0, 0.707); b2, a2 = biquad("lp", 1000, sr, 0, 0.707)
     side = lfilter(b2, a2, lfilter(b1, a1, y))
     lift = min(max(lift / 100, 0), 1)
     thr = -18 - 22 * lift; slope = 1 - 1 / (1 + 3 * lift); makeup = min(12, -thr * slope * 0.7)
     outg = 10 ** (out / 20); cut = min(max(cut / 100, 0), 1); gate_on = cut > 0.001
-    margin = 9 + 4 * cut; rng = (6 + 30 * cut) * (0.6 if two_mic else 1.0)
+    margin = 9 + 4 * cut; rng = (6 + 30 * cut)
     atk = np.exp(-1 / (0.004 * sr)); rel = np.exp(-1 / (0.160 * sr))
     g_atk = np.exp(-1 / (0.001 * sr)); g_rel = np.exp(-1 / (0.120 * sr)); hold_n = int(0.12 * sr)
-    open_c = np.exp(-1 / (0.003 * sr)); close_c = np.exp(-1 / ((0.150 if two_mic else 0.080) * sr))
+    open_c = np.exp(-1 / (0.003 * sr)); close_c = np.exp(-1 / (0.080 * sr))
     v_atk = np.exp(-1 / (0.002 * sr)); v_rel = np.exp(-1 / (0.030 * sr))
     f_smooth = np.exp(-1 / (0.25 * sr)); blk_n = int(0.1 * sr)
     N = 512; win = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(N) / (N - 1))

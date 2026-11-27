@@ -11,7 +11,7 @@ class NearField:
         self.low = (f >= 80) & (f < 1000)
         self.mid = (f >= 1000) & (f < 2500)
         self.hi = f >= 2500
-        self.lo_db = np.where(self.mid, 1.0, 3.0); self.w_db = np.where(self.mid, 3.0, 4.0)
+        self.lo_db = np.where(self.mid, 1.0, np.where(self.hi, 4.0, 3.0)); self.w_db = np.where(self.mid, 3.0, 4.0)
         self.pn = np.full(K, 1e-10); self.pf = np.full(K, 1e-10)
         self.base = np.zeros(K); self.g = np.ones(K)
         self.floor_lin = 10 ** (-30 * focus / 20)
@@ -37,7 +37,7 @@ class NearField:
             self.base += 0.02 * (ild - self.base)
         t = np.clip((ild - self.base - self.lo_db) / self.w_db, 0, 1)
         vf = np.clip((fr - 3) / 4, 0, 1)
-        t[self.hi] = np.maximum(t[self.hi], 0.8 * vf)
+        t[self.hi] = np.maximum(t[self.hi], 0.5 * vf)
         tg = self.floor_lin + (1 - self.floor_lin) * t
         self.g = np.where(tg > self.g, 0.5 * self.g + 0.5 * tg, 0.85 * self.g + 0.15 * tg)
         self.log.append((X.copy(), self.g.copy(), self.side if not self.near_a else 99))

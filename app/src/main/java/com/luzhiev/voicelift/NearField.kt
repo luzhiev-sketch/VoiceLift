@@ -146,12 +146,12 @@ class NearField {
             // How far sounds land on the two mics, learned while you're not talking.
             if (!talking) base[q] += 0.02 * (ild - base[q])
             val mid = q > lowHi && q <= midHi
-            val lo = if (mid) 1.0 else 3.0
+            val lo = if (mid) 1.0 else if (q > midHi) 4.0 else 3.0
             val w = if (mid) 3.0 else 4.0
             var t = ((ild - base[q] - lo) / w).coerceIn(0.0, 1.0)
             // Top band (consonants, breath): the two mics differ less there, so also trust
             // whether your voice band says you're talking.
-            if (q > midHi) t = maxOf(t, 0.8 * vf)
+            if (q > midHi) t = maxOf(t, 0.5 * vf)
             val tg = floorLin + (1.0 - floorLin) * t
             gain[q] = if (tg > gain[q]) 0.5 * gain[q] + 0.5 * tg else 0.85 * gain[q] + 0.15 * tg
             gsum += gain[q]

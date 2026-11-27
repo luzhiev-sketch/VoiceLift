@@ -114,7 +114,8 @@ class Dsp(private val sr: Double) {
     private val tmMid = Biquad()
     private val tmHarsh = Biquad()
     private val tmAir = Biquad()
-    // "Sexy / intimate": silkier 2.8 kHz, breathy sheen at 8 kHz, more breath, closer feel.
+    // "Sexy / intimate": silkier 2.8 kHz, a little sheen at 8 kHz, slightly closer feel.
+    // (Build 12 overdid it: +12 dB hiss between words and too airy while talking.)
     private val silk = Biquad()
     private val sheen = Biquad()
     private var twoMic = false
@@ -168,7 +169,7 @@ class Dsp(private val sr: Double) {
     private val gateRel = exp(-1.0 / (0.120 * sr))
     private val holdSamples = (0.120 * sr).toInt()
     private val openCoef = exp(-1.0 / (0.003 * sr))
-    private var closeCoef = exp(-1.0 / (0.080 * sr))
+    private val closeCoef = exp(-1.0 / (0.080 * sr))
 
     // Adaptive floor (minimum statistics)
     private var floorDb = -60.0
@@ -186,7 +187,7 @@ class Dsp(private val sr: Double) {
         set(DEFAULTS)
     }
 
-    /** Two-mic mode: NearField already removes far sound, so the gate can be gentler. */
+    /** Two-mic mode: tone correction for the 2-mic capture. */
     fun setTwoMic(on: Boolean) {
         twoMic = on
         lastParams?.let { set(it) }
@@ -211,13 +212,12 @@ class Dsp(private val sr: Double) {
         tmBoom.peak(110.0, if (twoMic) -5.0 else 0.0, 1.2, sr)
         tmMid.peak(900.0, if (twoMic) 4.0 else 0.0, 1.2, sr)
         tmHarsh.peak(2000.0, if (twoMic) -5.0 else 0.0, 1.6, sr)
-        tmAir.peak(6500.0, if (twoMic) 5.0 else 0.0, 0.9, sr)
+        tmAir.peak(6500.0, if (twoMic) 3.0 else 0.0, 0.9, sr)
         silk.peak(2800.0, -2.0 * sexy / 0.6, 1.2, sr)
-        sheen.peak(8000.0, 3.0 * sexy / 0.6, 1.0, sr)
-        breathBoostDb = (if (p.size > 7) p[7].toDouble() else 9.0) + 3.0 * sexy
-        closeCoef = exp(-1.0 / ((if (twoMic) 0.150 else 0.080) * sr))
-
-        val lift = ((p[4] + 25f * sexy.toFloat()) / 100f).toDouble().coerceIn(0.0, 1.0)
+        sheen.peak(8000.0, 1.5 * sexy / 0.6, 1.0, sr)
+        breathBoostDb = if (p.size > 7) p[7].toDouble() else 9.0
+        
+        val lift = ((p[4] + 10f * sexy.toFloat()) / 100f).toDouble().coerceIn(0.0, 1.0)
         thrDb = -18.0 - 22.0 * lift
         val ratio = 1.0 + 3.0 * lift
         slope = 1.0 - 1.0 / ratio
@@ -227,7 +227,7 @@ class Dsp(private val sr: Double) {
         val cut = if (p.size > 6) (p[6] / 100f).toDouble().coerceIn(0.0, 1.0) else 0.0
         gateOn = cut > 0.001
         gateMarginDb = 9.0 + 4.0 * cut
-        gateRangeDb = (6.0 + 30.0 * cut) * (if (twoMic) 0.6 else 1.0)
+        gateRangeDb = 6.0 + 30.0 * cut
     }
 
     fun process(buf: FloatArray, n: Int) {
