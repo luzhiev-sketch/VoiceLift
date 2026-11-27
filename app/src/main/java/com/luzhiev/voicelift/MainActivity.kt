@@ -528,20 +528,20 @@ class MainActivity : Activity() {
         root.addView(bottomBox)
         root.addView(alsoMicBox)
         bypassBox = CheckBox(this).apply {
-            text = "EXPERIMENT: switch off the phone's own call filter (noise suppression + auto gain) on calls"
-            isChecked = prefs.getBoolean("bypass", false)
+            text = "Phone call filter OFF (recommended: your voice untouched by the phone)"
+            isChecked = prefs.getBoolean("bypass", true)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bypass", c).apply() }
         }
         root.addView(bypassBox)
         rawBox2 = CheckBox(this).apply {
             text = "PURE: no VoiceLift processing (your bare mouth mic)"
-            isChecked = prefs.getBoolean("passthrough", false)
+            isChecked = prefs.getBoolean("passthrough", true)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("passthrough", c).apply() }
         }
         root.addView(rawBox2)
         gapBox = CheckBox(this).apply {
             text = "Light background cut, only between your words (with the box above)"
-            isChecked = prefs.getBoolean("gapcut", false)
+            isChecked = prefs.getBoolean("gapcut", true)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("gapcut", c).apply() }
         }
         root.addView(gapBox)
