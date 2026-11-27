@@ -60,6 +60,29 @@ class Biquad {
         set(1 + al * a, -2 * cs, 1 - al * a, 1 + al / a, -2 * cs, 1 - al / a)
     }
 
+    fun lowShelf(f: Double, gainDb: Double, sr: Double) {
+        val a = 10.0.pow(gainDb / 40.0)
+        val w = 2.0 * PI * f / sr
+        val cs = cos(w)
+        val sq = 2.0 * sqrt(a) * (sin(w) / 2.0 * sqrt(2.0))
+        set(
+            a * ((a + 1) - (a - 1) * cs + sq),
+            2 * a * ((a - 1) - (a + 1) * cs),
+            a * ((a + 1) - (a - 1) * cs - sq),
+            (a + 1) + (a - 1) * cs + sq,
+            -2 * ((a - 1) + (a + 1) * cs),
+            (a + 1) + (a - 1) * cs - sq,
+        )
+    }
+
+    /** Band-pass, 0 dB at the centre. */
+    fun bandPass(f: Double, q: Double, sr: Double) {
+        val w = 2.0 * PI * f / sr
+        val cs = cos(w)
+        val al = sin(w) / (2.0 * q)
+        set(al, 0.0, -al, 1 + al, -2 * cs, 1 - al)
+    }
+
     fun highShelf(f: Double, gainDb: Double, sr: Double) {
         val a = 10.0.pow(gainDb / 40.0)
         val w = 2.0 * PI * f / sr
@@ -112,6 +135,7 @@ class Dsp(private val sr: Double) {
     // Build 17: the breathy texture inside your voice (5-8 kHz) only while you talk, so the
     // silence between words stays as clean as build 10; 2 kHz trimmed to keep clarity where it was.
     private val breathAir = Biquad()
+    private val radio = Radio(sr)
     private val trim2k = Biquad()
 
     // Breath detector: spectral flatness of 2-9 kHz on 512-sample blocks.
@@ -195,6 +219,7 @@ class Dsp(private val sr: Double) {
         air.highShelf(7000.0, p[3].toDouble(), sr)
         breathAir.peak(6000.0, 5.0, 0.8, sr)
         trim2k.peak(2000.0, -2.5, 1.4, sr)
+        radio.set(if (p.size > 9) (p[9] / 100f).toDouble() else 0.6)
         breathBoostDb = if (p.size > 7) p[7].toDouble() else 9.0
 
         val lift = (p[4] / 100f).toDouble().coerceIn(0.0, 1.0)
@@ -291,6 +316,7 @@ class Dsp(private val sr: Double) {
             liftDb += breathBoostDb * breathAmt * (1.0 - voiceAmt)
 
             x *= dbToLin(liftDb) * outGain * gateMul
+            x = radio.process(x, voiceAmt)
             buf[i] = softClip(x).toFloat()
         }
     }
@@ -370,8 +396,8 @@ class Dsp(private val sr: Double) {
     }
 
     companion object {
-        /** in, depth, clarity, air, lift, out, cut, breath, focus (used by NearField) */
-        val DEFAULTS = floatArrayOf(0f, 28f, 0f, 2f, 30f, 0f, 50f, 9f, 80f)
+        /** in, depth, clarity, air, lift, out, cut, breath, focus (used by NearField), radio */
+        val DEFAULTS = floatArrayOf(0f, 28f, 0f, 2f, 30f, 0f, 50f, 9f, 80f, 60f)
         private const val TRIM = 0.7079457843841379 // -3 dB headroom for the bass
         private const val LN_TO_DB = 8.685889638065035 // 20 / ln(10)
         fun dbToLin(db: Double): Double = exp(db * 0.11512925464970229) // ln(10)/20

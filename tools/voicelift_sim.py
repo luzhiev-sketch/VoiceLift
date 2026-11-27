@@ -43,7 +43,7 @@ def process(x, sr, p, flat_thr=0.12, rel_c=0.0003, trace=False, two_mic=False):
     env = genv = ggain = venv = 0.0; hold = 0; floor = floor_t = -60.0
     blk_sum = 0.0; blk_cnt = 0; ring = [None] * 20; ring_i = 0
     bamt = 0.0; btgt = 0.0
-    outv = np.empty_like(y); bt = np.zeros(len(y) // N + 1)
+    outv = np.empty_like(y); bt = np.zeros(len(y) // N + 1); vas = np.zeros(len(y))
     for i, v in enumerate(y):
         if (i + 1) % N == 0:
             s = np.fft.fft(y[i + 1 - N:i + 1] * win)[lo:hi + 1]
@@ -75,6 +75,7 @@ def process(x, sr, p, flat_thr=0.12, rel_c=0.0003, trace=False, two_mic=False):
         sa = abs(side[i])
         venv = v_atk * venv + (1 - v_atk) * sa if sa > venv else v_rel * venv + (1 - v_rel) * sa
         vamt = min(max((L * np.log(venv + 1e-9) - floor - 4) / 8, 0.0), 1.0)
+        vas[i] = vamt
         a_ = abs(v); env = atk * env + (1 - atk) * a_ if a_ > env else rel * env + (1 - rel) * a_
         ed = L * np.log(env + 1e-9)
         gdb = makeup - ((ed - thr) * slope if ed > thr else 0)
@@ -84,6 +85,7 @@ def process(x, sr, p, flat_thr=0.12, rel_c=0.0003, trace=False, two_mic=False):
         az = abs(z)
         if az > 0.8: z = np.sign(z) * (0.8 + 0.2 * np.tanh((az - 0.8) / 0.2))
         outv[i] = z
+    if trace == 'va': return outv, vas
     return (outv, bt) if trace else outv
 
 if __name__ == "__main__":

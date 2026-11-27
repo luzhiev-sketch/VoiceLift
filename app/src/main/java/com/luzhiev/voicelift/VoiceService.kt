@@ -269,12 +269,22 @@ class VoiceService : IVoiceService.Stub {
         val addRule = ruleBCls.getMethod("addMixRule", Int::class.javaPrimitiveType, Any::class.java)
         addRule.invoke(ruleB, RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET, attr)
         if ((flags and Flags.ALSO_MIC) != 0) {
-            val micB = AudioAttributes.Builder()
-            AudioAttributes.Builder::class.java
-                .getMethod("setCapturePreset", Int::class.javaPrimitiveType)
-                .invoke(micB, MediaRecorder.AudioSource.MIC)
-            addRule.invoke(ruleB, RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET, micB.build())
-            log("also feeding voice notes / recorder apps (MIC)")
+            // Everywhere: plain mic (voice notes, recorders, Discord on some phones), camera/video
+            // (TikTok, Instagram, Snapchat), voice typing. Never the preset VoiceLift itself records with.
+            val presets = mutableListOf(
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.CAMCORDER,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            )
+            if ((flags and Flags.RAW) == 0) presets += MediaRecorder.AudioSource.UNPROCESSED
+            for (pr in presets) {
+                val b = AudioAttributes.Builder()
+                AudioAttributes.Builder::class.java
+                    .getMethod("setCapturePreset", Int::class.javaPrimitiveType)
+                    .invoke(b, pr)
+                addRule.invoke(ruleB, RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET, b.build())
+            }
+            log("everywhere: also feeding mic, camera/video, voice typing, unprocessed")
         }
         val rule = ruleBCls.getMethod("build").invoke(ruleB)
 
