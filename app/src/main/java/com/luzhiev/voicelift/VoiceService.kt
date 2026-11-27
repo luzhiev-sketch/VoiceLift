@@ -70,6 +70,7 @@ class VoiceService : IVoiceService.Stub {
     @Volatile private var errors = 0L
     @Volatile private var bypass: FilterBypass? = null
     @Volatile private var gap: GapCut? = null
+    @Volatile private var gold: Gold? = null
     @Volatile private var bypassThread: Thread? = null
     @Volatile private var stereo = false
     @Volatile private var near: NearField? = null
@@ -200,6 +201,8 @@ class VoiceService : IVoiceService.Stub {
                 gap = GapCut(SR.toDouble())
                 log("light background cut: only between your words (-10 dB)")
             }
+            gold = Gold(SR.toDouble()).also { setGold(it, params) }
+            log("gold: less nasal ${goldP(params, 9)} dB, depth ${goldP(params, 10)} dB, layers+sparkle ${goldP(params, 11).toInt()}%")
         }
         log("RUNNING. Call apps now hear VoiceLift.")
         return status()
@@ -450,6 +453,9 @@ class VoiceService : IVoiceService.Stub {
         log("mic ok, source=${Flags.sourceName(src)} (unprocessed supported=$unprocessedOk)")
     }
 
+    private fun goldP(p: FloatArray, i: Int): Double = (if (p.size > i) p[i] else Dsp.DEFAULTS[i]).toDouble()
+    private fun setGold(g: Gold, p: FloatArray) = g.set(goldP(p, 9), goldP(p, 10), goldP(p, 11) / 100.0)
+
     private fun focusOf(p: FloatArray): Double =
         if (p.size > 8) (p[8] / 100f).toDouble() else (Dsp.DEFAULTS[8] / 100f).toDouble()
 
@@ -506,6 +512,7 @@ class VoiceService : IVoiceService.Stub {
         val n = 480 // 10 ms
         val buf = FloatArray(n)
         val sbuf = FloatArray(n * 2)
+        val vbuf = FloatArray(n)
         rawPos = 0; rawFilled = false
         val out = ShortArray(n * 2)
         val tone = (flags and Flags.TONE) != 0
@@ -521,6 +528,7 @@ class VoiceService : IVoiceService.Stub {
                 if (ver != paramsVersion) {
                     ver = paramsVersion
                     dsp.set(params)
+                    gold?.let { setGold(it, params) }
                     near?.setFocus(focusOf(params))
                 }
                 val got: Int
@@ -564,8 +572,12 @@ class VoiceService : IVoiceService.Stub {
                     for (i in 0 until got) keepRaw(sbuf[2 * i], sbuf[2 * i + 1])
                     if ((flags and Flags.PASSTHROUGH) != 0) {
                         val gc = gap
-                        if (gc != null) gc.process(sbuf, got, buf)
-                        else for (i in 0 until got) buf[i] = sbuf[2 * i + 1] // mouth mic (ch1), untouched
+                        if (gc != null) gc.process(sbuf, got, buf, vbuf)
+                        else for (i in 0 until got) {
+                            buf[i] = sbuf[2 * i + 1] // mouth mic (ch1), untouched
+                            vbuf[i] = 1f
+                        }
+                        gold?.process(buf, got, vbuf)
                     } else {
                         near?.process(sbuf, got, buf)
                     }
@@ -633,6 +645,7 @@ class VoiceService : IVoiceService.Stub {
         bypass?.releaseAll()
         bypass = null
         gap = null
+        gold = null
         stereo = false
         near = null
         track?.let {

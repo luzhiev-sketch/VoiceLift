@@ -48,8 +48,8 @@ class GapCut(private val sr: Double, rangeDb: Double = 10.0) {
 
     private fun c(t: Double) = exp(-1.0 / (t * sr))
 
-    /** Interleaved stereo in (ch1 = mouth mic), mono out. */
-    fun process(stereo: FloatArray, frames: Int, out: FloatArray) {
+    /** Interleaved stereo in (ch1 = mouth mic), mono out; voice[i] = 0..1 how open (you talking). */
+    fun process(stereo: FloatArray, frames: Int, out: FloatArray, voice: FloatArray? = null) {
         for (i in 0 until frames) {
             val a = stereo[2 * i].toDouble()
             val b = stereo[2 * i + 1]
@@ -79,6 +79,7 @@ class GapCut(private val sr: Double, rangeDb: Double = 10.0) {
             dl[dpos] = b
             dpos = (dpos + 1) % look
             out[i] = (delayed * g).toFloat()
+            if (voice != null) voice[i] = ((g - floorLin) / (1.0 - floorLin)).coerceIn(0.0, 1.0).toFloat()
         }
     }
 }
