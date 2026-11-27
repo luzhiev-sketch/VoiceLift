@@ -201,8 +201,12 @@ class VoiceService : IVoiceService.Stub {
                 gap = GapCut(SR.toDouble())
                 log("light background cut: only between your words (-10 dB)")
             }
-            gold = Gold(SR.toDouble()).also { setGold(it, params) }
-            log("gold: less nasal ${goldP(params, 9)} dB, depth ${goldP(params, 10)} dB, layers+sparkle ${goldP(params, 11).toInt()}%")
+            if ((f and Flags.GOLD) != 0) {
+                gold = Gold(SR.toDouble()).also { setGold(it, params) }
+                log("gold voice: less nasal ${goldP(params, 9)} dB, depth ${goldP(params, 10)} dB, layers ${goldP(params, 11).toInt()}%")
+            } else {
+                log("gold voice off: bare voice")
+            }
         }
         log("RUNNING. Call apps now hear VoiceLift.")
         return status()

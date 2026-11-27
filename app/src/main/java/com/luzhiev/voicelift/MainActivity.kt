@@ -68,6 +68,7 @@ class MainActivity : Activity() {
     private lateinit var bypassBox: CheckBox
     private lateinit var rawBox2: CheckBox
     private lateinit var gapBox: CheckBox
+    private lateinit var goldBox: CheckBox
     private lateinit var testInfo: TextView
     @Volatile private var testBusy = false
     private var testClip: ShortArray? = null
@@ -230,6 +231,7 @@ class MainActivity : Activity() {
         if (bypassBox.isChecked) f = f or Flags.BYPASS_FILTER
         if (rawBox2.isChecked) f = f or Flags.PASSTHROUGH
         if (gapBox.isChecked) f = f or Flags.GAPCUT
+        if (goldBox.isChecked) f = f or Flags.GOLD
         return f
     }
 
@@ -476,11 +478,8 @@ class MainActivity : Activity() {
             setTypeface(typeface, Typeface.BOLD)
         })
         root.addView(TextView(this).apply {
-            text = "Makes call apps hear a fuller version of your voice.\n\n" +
-                "First test: tick 'Test tone', tap Start, then call your other phone on Discord or Messenger. " +
-                "If the other phone hears beeping instead of you, routing works. " +
-                "Then untick it and tap Start again for your real voice.\n\n" +
-                "Use earpiece mode (not speaker) so the other person doesn't hear an echo."
+            text = "Your voice on every call: your bare mouth mic with your gold tone, the phone's call " +
+                "filter switched off, and room/PC sound lowered only in your pauses. Tap Start."
             textSize = 14f
             setPadding(0, dp(6), 0, dp(12))
         })
@@ -493,79 +492,55 @@ class MainActivity : Activity() {
             setPadding(0, dp(8), 0, dp(8))
         }
         buttons.addView(Button(this).apply {
-            text = "Grant Shizuku"
-            setOnClickListener { grant() }
-        })
-        buttons.addView(Button(this).apply {
             text = "Start"
+            textSize = 18f
             setOnClickListener { startEngine() }
         })
         buttons.addView(Button(this).apply {
             text = "Stop"
+            textSize = 18f
             setOnClickListener { stopEngine() }
+        })
+        buttons.addView(Button(this).apply {
+            text = "Grant Shizuku"
+            setOnClickListener { grant() }
         })
         root.addView(buttons)
 
-        toneBox = CheckBox(this).apply {
-            text = "Test tone (check routing, no mic)"
-            isChecked = prefs.getBoolean("tone", false)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("tone", c).apply() }
-        }
-        rawBox = CheckBox(this).apply {
-            text = "Raw mic (skip the phone's filter on our side)"
-            isChecked = prefs.getBoolean("raw", true)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("raw", c).apply() }
-        }
-        bottomBox = CheckBox(this).apply {
-            text = "Bottom mic (next to the charging port)"
-            isChecked = prefs.getBoolean("bottom", true)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bottom", c).apply() }
+        goldBox = CheckBox(this).apply {
+            text = "Gold voice (your pick: less nasal, deeper, light layers). Off = bare voice."
+            isChecked = prefs.getBoolean("gold", true)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("gold", c).apply() }
         }
         alsoMicBox = CheckBox(this).apply {
-            text = "Everywhere: camera/video apps (TikTok etc.) + voice typing. Calls always on."
+            text = "Everywhere: also camera/video apps (TikTok etc.) and voice typing"
             isChecked = prefs.getBoolean("alsoMic", false)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("alsoMic", c).apply() }
         }
-        root.addView(toneBox)
-        root.addView(rawBox)
-        root.addView(bottomBox)
+        root.addView(goldBox)
         root.addView(alsoMicBox)
-        bypassBox = CheckBox(this).apply {
-            text = "Phone call filter OFF (recommended: your voice untouched by the phone)"
-            isChecked = prefs.getBoolean("bypass", true)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bypass", c).apply() }
-        }
-        root.addView(bypassBox)
-        rawBox2 = CheckBox(this).apply {
-            text = "PURE: no VoiceLift processing (your bare mouth mic)"
-            isChecked = prefs.getBoolean("passthrough", true)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("passthrough", c).apply() }
-        }
-        root.addView(rawBox2)
-        gapBox = CheckBox(this).apply {
-            text = "Light background cut, only between your words (with the box above)"
-            isChecked = prefs.getBoolean("gapcut", true)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("gapcut", c).apply() }
-        }
-        root.addView(gapBox)
         root.addView(TextView(this).apply {
-            text = "Checkbox changes apply on the next Start. Sliders apply live."
+            text = "Switch changes apply on the next Start."
             textSize = 12f
-            setPadding(0, 0, 0, dp(10))
         })
 
-        for (i in knobs.indices) addSlider(root, i)
+        statusText = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+            setTextIsSelectable(true)
+            setPadding(0, dp(10), 0, dp(6))
+            text = "Status will show here."
+        }
+        root.addView(statusText)
 
         root.addView(TextView(this).apply {
             text = "Self test"
             textSize = 18f
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(0, dp(16), 0, 0)
+            setPadding(0, dp(12), 0, 0)
         })
         root.addView(TextView(this).apply {
-            text = "Records 15 s the same way call apps do (phone filter included) and plays it back. " +
-                "With VoiceLift running you hear your processed voice; stop it and test again to compare. " +
-                "Save puts the clip in Downloads/VoiceLift so you can send it."
+            text = "Records 15 s the way call apps do, then plays it back. Save puts it in Download/VoiceLift."
             textSize = 13f
         })
         val testRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -588,15 +563,69 @@ class MainActivity : Activity() {
         }
         root.addView(testInfo)
 
+        // Everything else lives in a closed "Advanced" section so nothing gets bumped by accident.
+        val adv = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (prefs.getBoolean("advOpen", false)) View.VISIBLE else View.GONE
+        }
         root.addView(Button(this).apply {
+            fun label() { text = if (adv.visibility == View.VISIBLE) "Advanced ▾" else "Advanced ▸" }
+            label()
+            setOnClickListener {
+                adv.visibility = if (adv.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                prefs.edit().putBoolean("advOpen", adv.visibility == View.VISIBLE).apply()
+                label()
+            }
+        })
+        root.addView(adv)
+
+        bypassBox = CheckBox(this).apply {
+            text = "Phone call filter OFF (recommended)"
+            isChecked = prefs.getBoolean("bypass", true)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bypass", c).apply() }
+        }
+        rawBox2 = CheckBox(this).apply {
+            text = "PURE path: bare mouth mic (untick = old build 10 processing)"
+            isChecked = prefs.getBoolean("passthrough", true)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("passthrough", c).apply() }
+        }
+        gapBox = CheckBox(this).apply {
+            text = "Background cut in your pauses only (pure path)"
+            isChecked = prefs.getBoolean("gapcut", true)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("gapcut", c).apply() }
+        }
+        toneBox = CheckBox(this).apply {
+            text = "Test tone (check routing, no mic)"
+            isChecked = prefs.getBoolean("tone", false)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("tone", c).apply() }
+        }
+        rawBox = CheckBox(this).apply {
+            text = "Raw mic"
+            isChecked = prefs.getBoolean("raw", true)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("raw", c).apply() }
+        }
+        bottomBox = CheckBox(this).apply {
+            text = "Bottom mic"
+            isChecked = prefs.getBoolean("bottom", true)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bottom", c).apply() }
+        }
+        for (v in listOf(bypassBox, rawBox2, gapBox, toneBox, rawBox, bottomBox)) adv.addView(v)
+        adv.addView(TextView(this).apply {
+            text = "Gold sliders apply live. The other sliders only matter with the PURE path unticked."
+            textSize = 12f
+            setPadding(0, dp(8), 0, dp(4))
+        })
+        val goldFirst = knobs.indices.filter { knobs[it].key.startsWith("g") } + knobs.indices.filter { !knobs[it].key.startsWith("g") }
+        for (i in goldFirst) addSlider(adv, i)
+
+        adv.addView(Button(this).apply {
             text = "Save raw mics (last 15 s, for tuning)"
             setOnClickListener {
                 val msg = try { service?.saveRaw() ?: "Start VoiceLift first" } catch (t: Throwable) { "Save failed: ${t.message}" }
                 testInfo.text = msg
             }
         })
-
-        root.addView(Button(this).apply {
+        adv.addView(Button(this).apply {
             text = "Reset sliders"
             setOnClickListener {
                 for (i in knobs.indices) values[i] = knobs[i].def
@@ -606,15 +635,6 @@ class MainActivity : Activity() {
                 refreshShizuku()
             }
         })
-
-        statusText = TextView(this).apply {
-            typeface = Typeface.MONOSPACE
-            textSize = 12f
-            setTextIsSelectable(true)
-            setPadding(0, dp(14), 0, 0)
-            text = "Status will show here."
-        }
-        root.addView(statusText)
 
         return ScrollView(this).apply {
             addView(
@@ -666,6 +686,6 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        private const val PRESET_VERSION = 7
+        private const val PRESET_VERSION = 8
     }
 }
