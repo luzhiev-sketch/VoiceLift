@@ -464,6 +464,7 @@ class VoiceService : IVoiceService.Stub {
         } catch (_: Throwable) {
         }
         val dsp = Dsp(SR.toDouble())
+        dsp.setTwoMic(stereo)
         var ver = -1
         val n = 480 // 10 ms
         val buf = FloatArray(n)
