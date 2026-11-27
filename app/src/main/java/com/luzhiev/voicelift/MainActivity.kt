@@ -69,6 +69,7 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("voicelift", MODE_PRIVATE) }
     private var bindRequested = false
+    private var bindAt = 0L
 
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, VoiceService::class.java.name))
@@ -82,7 +83,10 @@ class MainActivity : Activity() {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             if (binder != null && binder.pingBinder()) {
                 service = IVoiceService.Stub.asInterface(binder)
-                refreshStatus()
+                runOnUiThread {
+                    refreshShizuku()
+                    refreshStatus()
+                }
             }
         }
 
@@ -107,6 +111,11 @@ class MainActivity : Activity() {
     private val poller = object : Runnable {
         override fun run() {
             refreshStatus()
+            if (service == null && bindRequested) {
+                // Shizuku sometimes drops a bind request (e.g. it restarted): ask again.
+                if (android.os.SystemClock.uptimeMillis() - bindAt > 12_000) bindRequested = false
+                refreshShizuku()
+            }
             handler.postDelayed(this, 700)
         }
     }
@@ -164,7 +173,9 @@ class MainActivity : Activity() {
                 else -> {
                     val uid = Shizuku.getUid()
                     "Shizuku: ready (" + (if (uid == 0) "root" else if (uid == 2000) "adb shell" else "uid $uid") + ")" +
-                        (if (service != null) " · engine connected" else " · connecting engine…")
+                        (if (service != null) " · engine connected" else " · starting engine… " +
+                            ((android.os.SystemClock.uptimeMillis() - bindAt) / 1000).coerceAtLeast(0) + " s" +
+                            " (first start after an update takes longer)")
                 }
             }
         } catch (t: Throwable) {
@@ -177,6 +188,7 @@ class MainActivity : Activity() {
     private fun bindEngine() {
         if (bindRequested) return
         bindRequested = true
+        bindAt = android.os.SystemClock.uptimeMillis()
         try {
             Shizuku.bindUserService(userServiceArgs, connection)
         } catch (t: Throwable) {
