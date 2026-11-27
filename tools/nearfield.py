@@ -15,8 +15,8 @@ class NearField:
         self.pn = np.full(K, 1e-10); self.pf = np.full(K, 1e-10)
         self.base = np.zeros(K); self.g = np.ones(K)
         self.floor_lin = 10 ** (-30 * focus / 20)
-        self.ring = []; self.side = -6.0; self.near_a = False   # Poco F6: ch1 is the mouth (bottom) mic
-        self.dring = []; self.hops = 0; self.active = True; self.p90 = 9.0; self.proven = False
+        self.ring = []; self.peak = -60.0; self.side = -6.0; self.near_a = False   # Poco F6: ch1 is the mouth (bottom) mic
+        self.dring = []; self.hops = 0; self.active = True; self.p90 = 9.0; self.proven = False; self.low = 0
         self.log = []
     def frame(self, a, b):
         A = np.fft.rfft(a * self.win); B = np.fft.rfft(b * self.win)
@@ -26,17 +26,20 @@ class NearField:
         self.ring.append(lvl); self.ring = self.ring[-375:]
         floor = min(self.ring)
         d = la - lb
-        if lvl > floor + 8 and abs(d) < 13:
+        # your voice is the loudest thing at the mic: only learn the mouth mic from near-peak frames
+        self.peak = lvl if lvl > self.peak else self.peak - 0.002
+        if lvl > max(floor + 8, self.peak - 10) and abs(d) < 13:
             self.side += 0.02 * (d - self.side)
-            self.dring.append(abs(d)); self.dring = self.dring[-1000:]
+            self.dring.append(-d); self.dring = self.dring[-1000:]   # how much louder the mouth mic (ch1) is
         # safety: is your voice clearly louder in one mic? (p90 of the level difference, last ~5 s)
         self.hops += 1
         if self.hops % 94 == 0 and len(self.dring) >= 100:
             self.p90 = float(np.percentile(self.dring, 90))
-            if self.p90 > 5: self.proven = True; self.active = True
-            elif not self.proven and len(self.dring) >= 1000: self.active = False
-        if self.near_a and self.side < -3: self.near_a = False
-        elif not self.near_a and self.side > 3: self.near_a = True
+            if self.p90 > 5: self.active = True; self.low = 0
+            elif self.p90 < 4:
+                self.low += 1
+                if self.low >= 20: self.active = False   # ~10 s of sound with no mic difference
+        self.near_a = False   # Poco F6: ch1 is always the mouth mic (7-9 dB louder on all 4 raw saves)
         X, Pn, Pf = (A, pa, pb) if self.near_a else (B, pb, pa)
         fr = 10 * np.log10(Pn[self.low].sum() / Pf[self.low].sum())
         self.pn = 0.3 * self.pn + 0.7 * Pn; self.pf = 0.3 * self.pf + 0.7 * Pf

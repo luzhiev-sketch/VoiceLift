@@ -52,12 +52,13 @@ class NearField {
     private val lowLo = 1
     private val lowHi = 10
     private val midHi = 26
-    private var nearIsA = false // Poco F6: ch1 is the mouth (bottom) mic; auto-switches if not
+    private val nearIsA = false // Poco F6: ch1 is the mouth (bottom) mic
     // Safety: if your voice isn't clearly louder in one mic (some mic modes give near-identical
     // channels), the focus can't tell you from the room and would cut your voice: switch it off.
     @Volatile var active = true
         private set
-    private var proven = false
+    private var lowChecks = 0
+    private var peak = -60.0
     private val dRing = DoubleArray(1000)
     private val dSort = DoubleArray(1000)
     private var dCount = 0
@@ -137,28 +138,32 @@ class NearField {
         lvlPos = (lvlPos + 1) % lvlRing.size
         var floor = Double.MAX_VALUE
         for (v in lvlRing) if (!v.isNaN() && v < floor) floor = v
-        // Which mic is at your mouth: the one louder in the voice band while you talk.
-        // Taps and handling noise (>13 dB broadband) are ignored; hysteresis avoids flapping.
+        // Build 20: the mouth mic is always ch1 on the Poco F6 (7-9 dB louder on all four raw
+        // saves). Build 19 tried to detect it and a tap near the top mic flipped it to ch0, which
+        // made the focus treat your voice as background ("voice 1 dB louder, avg gain -10 dB").
+        // Measurement now only learns from your loudest moments (your voice), never quiet
+        // background, and is used for the status line and the safety below.
         val d = la - lb
-        if (lvl > floor + 8.0 && abs(d) < 13.0) {
+        peak = if (lvl > peak) lvl else peak - 0.002
+        if (lvl > maxOf(floor + 8.0, peak - 10.0) && abs(d) < 13.0) {
             side += 0.02 * (d - side)
-            dRing[dPos] = abs(d)
+            dRing[dPos] = -d // how much louder ch1 (mouth) is
             dPos = (dPos + 1) % dRing.size
             if (dCount < dRing.size) dCount++
         }
-        if (nearIsA && side < -3.0) nearIsA = false else if (!nearIsA && side > 3.0) nearIsA = true
-        // Once your voice shows a clear difference (p90 > 5 dB over the last ~5 s) the focus is
-        // trusted for the session; if lots of sound never shows one, the focus switches off.
+        // Safety: if ~10 s of your sound shows no clear mic difference, switch the focus off
+        // rather than cut your voice. Any clear difference switches it straight back on.
         hops++
         if (hops % 94 == 0 && dCount >= 100) {
             System.arraycopy(dRing, 0, dSort, 0, dCount)
             java.util.Arrays.sort(dSort, 0, dCount)
             p90 = dSort[(dCount * 9) / 10]
             if (p90 > 5.0) {
-                proven = true
                 active = true
-            } else if (!proven && dCount >= 1000) {
-                active = false
+                lowChecks = 0
+            } else if (p90 < 4.0) {
+                lowChecks++
+                if (lowChecks >= 20) active = false
             }
         }
 
@@ -211,10 +216,10 @@ class NearField {
         val c = corr
         if (c > 0.995 && abs(side) < 0.5) return "2 mics: identical signals (phone gives only one mic here)"
         if (!active) return String.format(java.util.Locale.US,
-            "2 mics: voice only %.0f dB louder in one mic, focus OFF (would cut your voice)", p90)
+            "2 mics: voice only %.0f dB louder in the mouth mic, focus OFF (would cut your voice)", p90)
         return String.format(
-            java.util.Locale.US, "2 mics: mouth=ch%d, voice %.0f dB louder there, focus %.0f%%, avg gain %.0f dB",
-            if (nearIsA) 0 else 1, abs(side), focus * 100, gainDb,
+            java.util.Locale.US, "2 mics: mouth=ch1, your voice %.0f dB louder there, focus %.0f%%, avg gain %.0f dB",
+            p90, focus * 100, gainDb,
         )
     }
 }
