@@ -257,8 +257,16 @@ class VoiceService : IVoiceService.Stub {
         val ruleCls = Class.forName("android.media.audiopolicy.AudioMixingRule")
         val ruleBCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
         val ruleB = ruleBCls.getConstructor().newInstance()
-        ruleBCls.getMethod("addMixRule", Int::class.javaPrimitiveType, Any::class.java)
-            .invoke(ruleB, RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET, attr)
+        val addRule = ruleBCls.getMethod("addMixRule", Int::class.javaPrimitiveType, Any::class.java)
+        addRule.invoke(ruleB, RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET, attr)
+        if ((flags and Flags.ALSO_MIC) != 0) {
+            val micB = AudioAttributes.Builder()
+            AudioAttributes.Builder::class.java
+                .getMethod("setCapturePreset", Int::class.javaPrimitiveType)
+                .invoke(micB, MediaRecorder.AudioSource.MIC)
+            addRule.invoke(ruleB, RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET, micB.build())
+            log("also feeding voice notes / recorder apps (MIC)")
+        }
         val rule = ruleBCls.getMethod("build").invoke(ruleB)
 
         val mixCls = Class.forName("android.media.audiopolicy.AudioMix")
@@ -332,8 +340,7 @@ class VoiceService : IVoiceService.Stub {
     @SuppressLint("MissingPermission")
     private fun openRecord(ctx: Context, am: AudioManager) {
         val unprocessedOk = am.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
-        val raw = (flags and Flags.RAW) != 0 && unprocessedOk
-        val src = if (raw) MediaRecorder.AudioSource.UNPROCESSED else MediaRecorder.AudioSource.MIC
+        val src = Flags.captureSource(flags, unprocessedOk)
         val fmt = AudioFormat.Builder()
             .setSampleRate(SR)
             .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
@@ -367,7 +374,7 @@ class VoiceService : IVoiceService.Stub {
             throw IllegalStateException("mic did not start recording (as ${ctx.opPackageName})")
         }
         record = r
-        log("mic ok, source=${if (raw) "UNPROCESSED" else "MIC"} (unprocessed supported=$unprocessedOk)")
+        log("mic ok, source=${Flags.sourceName(src)} (unprocessed supported=$unprocessedOk)")
     }
 
     // ── Audio loop ──────────────────────────────────────────────────────────

@@ -12,4 +12,21 @@ object Flags {
 
     /** Mic is recorded by the VoiceLift app itself and streamed to the engine over a pipe. */
     const val APP_CAPTURE = 8
+
+    /** Also feed apps recording with the plain MIC preset (voice notes, recorders). */
+    const val ALSO_MIC = 16
+
+    /** Mic preset VoiceLift itself records with. When ALSO_MIC is on it must not be MIC, or we'd hear ourselves. */
+    fun captureSource(flags: Int, unprocessedOk: Boolean): Int = when {
+        (flags and RAW) != 0 && unprocessedOk -> android.media.MediaRecorder.AudioSource.UNPROCESSED
+        (flags and ALSO_MIC) != 0 -> android.media.MediaRecorder.AudioSource.VOICE_PERFORMANCE
+        else -> android.media.MediaRecorder.AudioSource.MIC
+    }
+
+    fun sourceName(src: Int): String = when (src) {
+        android.media.MediaRecorder.AudioSource.UNPROCESSED -> "UNPROCESSED"
+        android.media.MediaRecorder.AudioSource.VOICE_PERFORMANCE -> "VOICE_PERFORMANCE"
+        android.media.MediaRecorder.AudioSource.MIC -> "MIC"
+        else -> "source $src"
+    }
 }

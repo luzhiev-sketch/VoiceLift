@@ -87,8 +87,12 @@ class Biquad {
  * Voice chain tuned for a deep, breathy voice:
  * rumble cut -> low shelf "depth" -> presence peak "clarity" -> high shelf "air"
  * -> compressor with makeup ("lift" brings kisses/breaths up) -> soft clip.
+ * A soft downward expander ("background cut") turns down anything much quieter
+ * than a close voice (PC music, room), applied after the compressor so the
+ * compressor's makeup gain can't undo it.
  *
- * Params: [0] input dB, [1] depth dB, [2] clarity dB, [3] air dB, [4] lift 0..100, [5] output dB
+ * Params: [0] input dB, [1] depth dB, [2] clarity dB, [3] air dB, [4] lift 0..100,
+ *         [5] output dB, [6] background cut 0..100 (optional)
  */
 class Dsp(private val sr: Double) {
     private val hp = Biquad()
@@ -105,8 +109,21 @@ class Dsp(private val sr: Double) {
     private val atk = exp(-1.0 / (0.004 * sr))
     private val rel = exp(-1.0 / (0.160 * sr))
 
+    // Background cut (downward expander with hold)
+    private var gateOn = false
+    private var gateThrDb = -60.0
+    private var gateRangeDb = 0.0
+    private var gateEnv = 0.0
+    private var holdLeft = 0
+    private var gateGainDb = 0.0
+    private val gateAtk = exp(-1.0 / (0.001 * sr))
+    private val gateRel = exp(-1.0 / (0.120 * sr))
+    private val holdSamples = (0.120 * sr).toInt()
+    private val openCoef = exp(-1.0 / (0.003 * sr))
+    private val closeCoef = exp(-1.0 / (0.080 * sr))
+
     init {
-        set(floatArrayOf(0f, 4f, 3f, 2f, 50f, 0f))
+        set(floatArrayOf(0f, 4f, 3f, 2f, 50f, 0f, 40f))
     }
 
     fun set(p: FloatArray) {
@@ -122,6 +139,10 @@ class Dsp(private val sr: Double) {
         slope = 1.0 - 1.0 / ratio
         makeupDb = min(12.0, -thrDb * slope * 0.7)
         outGain = dbToLin(p[5].toDouble())
+        val cut = if (p.size > 6) (p[6] / 100f).toDouble().coerceIn(0.0, 1.0) else 0.0
+        gateOn = cut > 0.001
+        gateThrDb = -62.0 + 30.0 * cut   // 40% -> -50 dB, 100% -> -32 dB
+        gateRangeDb = 6.0 + 24.0 * cut   // max attenuation
     }
 
     fun process(buf: FloatArray, n: Int) {
@@ -132,13 +153,32 @@ class Dsp(private val sr: Double) {
             x = presence.process(x)
             x = air.process(x)
 
+            // Background cut detection on the shaped voice, before the compressor.
+            var gateMul = 1.0
+            if (gateOn) {
+                val ga = abs(x)
+                if (ga > gateEnv) {
+                    gateEnv = gateAtk * gateEnv + (1 - gateAtk) * ga
+                    holdLeft = holdSamples
+                } else if (holdLeft > 0) {
+                    holdLeft--
+                } else {
+                    gateEnv = gateRel * gateEnv + (1 - gateRel) * ga
+                }
+                val gDbEnv = LN_TO_DB * ln(gateEnv + 1e-9)
+                val target = if (gDbEnv >= gateThrDb) 0.0 else -min(gateRangeDb, (gateThrDb - gDbEnv) * 1.5)
+                val c = if (target > gateGainDb) openCoef else closeCoef
+                gateGainDb = c * gateGainDb + (1 - c) * target
+                gateMul = dbToLin(gateGainDb)
+            }
+
             val a = abs(x)
             env = if (a > env) atk * env + (1 - atk) * a else rel * env + (1 - rel) * a
             val envDb = LN_TO_DB * ln(env + 1e-9)
             var gDb = makeupDb
             if (envDb > thrDb) gDb -= (envDb - thrDb) * slope
 
-            x *= dbToLin(gDb) * outGain
+            x *= dbToLin(gDb) * outGain * gateMul
             buf[i] = softClip(x).toFloat()
         }
     }

@@ -1,12 +1,18 @@
 package com.luzhiev.voicelift
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.Typeface
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -41,6 +47,7 @@ class MainActivity : Activity() {
         Knob("air", "Air / breath", 0f, 10f, 2f, " dB"),
         Knob("lift", "Lift quiet sounds (kisses)", 0f, 100f, 50f, " %"),
         Knob("out", "Output gain", -12f, 12f, 0f, " dB"),
+        Knob("cut", "Background cut (PC sound, room)", 0f, 100f, 40f, " %"),
     )
     private val values = FloatArray(knobs.size)
 
@@ -50,6 +57,10 @@ class MainActivity : Activity() {
     private lateinit var toneBox: CheckBox
     private lateinit var rawBox: CheckBox
     private lateinit var bottomBox: CheckBox
+    private lateinit var alsoMicBox: CheckBox
+    private lateinit var testInfo: TextView
+    @Volatile private var testBusy = false
+    private var testClip: ShortArray? = null
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("voicelift", MODE_PRIVATE) }
     private var bindRequested = false
@@ -186,6 +197,7 @@ class MainActivity : Activity() {
         if (toneBox.isChecked) f = f or Flags.TONE
         if (rawBox.isChecked) f = f or Flags.RAW
         if (bottomBox.isChecked) f = f or Flags.BOTTOM_MIC
+        if (alsoMicBox.isChecked) f = f or Flags.ALSO_MIC
         return f
     }
 
@@ -286,6 +298,102 @@ class MainActivity : Activity() {
         }
     }
 
+    // ── Self test ───────────────────────────────────────────────────────────
+
+    @SuppressLint("MissingPermission")
+    private fun recordTest() {
+        if (!hasMicPermission()) {
+            requestMic()
+            testInfo.text = "Allow the mic permission, then tap again."
+            return
+        }
+        if (testBusy) return
+        testBusy = true
+        testInfo.text = "Recording 8 s… talk, kiss, breathe like you would on a call."
+        Thread {
+            var msg: String
+            try {
+                val sr = 48000
+                val total = sr * 8
+                val clip = ShortArray(total)
+                val min = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                val r = AudioRecord.Builder()
+                    .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(sr)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                            .build(),
+                    )
+                    .setBufferSizeInBytes(maxOf(min, sr))
+                    .build()
+                r.startRecording()
+                var off = 0
+                while (off < total) {
+                    val n = r.read(clip, off, minOf(4800, total - off))
+                    if (n <= 0) break
+                    off += n
+                }
+                r.stop()
+                r.release()
+                val c = clip.copyOf(off)
+                testClip = c
+                runOnUiThread { testInfo.text = "Playing back…" }
+                playClip(c)
+                msg = "Done. That's roughly what call apps receive. Tap Play again to replay."
+            } catch (t: Throwable) {
+                msg = "Test failed: $t"
+            }
+            runOnUiThread {
+                testInfo.text = msg
+                testBusy = false
+            }
+        }.start()
+    }
+
+    private fun replayTest() {
+        val c = testClip ?: run {
+            testInfo.text = "Record a test first."
+            return
+        }
+        if (testBusy) return
+        testBusy = true
+        Thread {
+            try {
+                playClip(c)
+            } catch (_: Throwable) {
+            }
+            testBusy = false
+        }.start()
+    }
+
+    private fun playClip(c: ShortArray) {
+        if (c.isEmpty()) return
+        val t = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setSampleRate(48000)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build(),
+            )
+            .setBufferSizeInBytes(c.size * 2)
+            .setTransferMode(AudioTrack.MODE_STATIC)
+            .build()
+        t.write(c, 0, c.size)
+        t.play()
+        Thread.sleep(c.size * 1000L / 48000 + 300)
+        t.stop()
+        t.release()
+    }
+
     // ── UI ──────────────────────────────────────────────────────────────────
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
@@ -347,9 +455,15 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("bottom", true)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bottom", c).apply() }
         }
+        alsoMicBox = CheckBox(this).apply {
+            text = "Also voice notes & recorder apps"
+            isChecked = prefs.getBoolean("alsoMic", false)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("alsoMic", c).apply() }
+        }
         root.addView(toneBox)
         root.addView(rawBox)
         root.addView(bottomBox)
+        root.addView(alsoMicBox)
         root.addView(TextView(this).apply {
             text = "Checkbox changes apply on the next Start. Sliders apply live."
             textSize = 12f
@@ -357,6 +471,33 @@ class MainActivity : Activity() {
         })
 
         for (i in knobs.indices) addSlider(root, i)
+
+        root.addView(TextView(this).apply {
+            text = "Self test"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(16), 0, 0)
+        })
+        root.addView(TextView(this).apply {
+            text = "Records 8 s the same way call apps do (phone filter included) and plays it back. " +
+                "With VoiceLift running you hear your processed voice; stop it and test again to compare."
+            textSize = 13f
+        })
+        val testRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        testRow.addView(Button(this).apply {
+            text = "Record 8 s test"
+            setOnClickListener { recordTest() }
+        })
+        testRow.addView(Button(this).apply {
+            text = "Play again"
+            setOnClickListener { replayTest() }
+        })
+        root.addView(testRow)
+        testInfo = TextView(this).apply {
+            textSize = 13f
+            text = ""
+        }
+        root.addView(testInfo)
 
         root.addView(Button(this).apply {
             text = "Reset sliders"

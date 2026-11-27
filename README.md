@@ -11,7 +11,9 @@ Makes call apps (Messenger, Discord, WhatsApp…) hear a fuller version of your 
   - **Clarity**: presence boost at 3.2 kHz
   - **Air**: high-shelf boost at 9 kHz for breath and texture
   - **Lift**: compressor with makeup gain, brings quiet sounds like kisses up
-- No noise gate, so quiet sounds are never cut.
+  - **Background cut**: soft expander that turns down anything much quieter than your close voice (PC sound, room). Gentle and slow to close, so word endings and breaths survive
+- Optional: also feed voice notes and recorder apps.
+- **Self test**: records 8 s the way call apps do (phone filter included) and plays it back, so you can tune without calling yourself.
 
 The call app may still run the phone's own filter on top. Your voice reaches it louder and richer, so more of it survives.
 

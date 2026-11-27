@@ -11,7 +11,6 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.Process
@@ -75,7 +74,7 @@ class CaptureService : Service() {
         }
         val am = getSystemService(AudioManager::class.java)
         val unprocessedOk = am.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
-        val src = if ((f and Flags.RAW) != 0 && unprocessedOk) MediaRecorder.AudioSource.UNPROCESSED else MediaRecorder.AudioSource.MIC
+        val src = Flags.captureSource(f, unprocessedOk)
         val min = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT)
         var rec: AudioRecord? = null
         val out = ParcelFileDescriptor.AutoCloseOutputStream(pfd)
