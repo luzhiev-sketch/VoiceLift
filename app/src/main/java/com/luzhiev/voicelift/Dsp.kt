@@ -109,6 +109,10 @@ class Dsp(private val sr: Double) {
     private val sizzle = Biquad()
     private val clarity = Biquad()
     private val air = Biquad()
+    // Build 17: the breathy texture inside your voice (5-8 kHz) only while you talk, so the
+    // silence between words stays as clean as build 10; 2 kHz trimmed to keep clarity where it was.
+    private val breathAir = Biquad()
+    private val trim2k = Biquad()
 
     // Breath detector: spectral flatness of 2-9 kHz on 512-sample blocks.
     // Breath = flat noise, birds = tonal, so only breaths count.
@@ -189,6 +193,8 @@ class Dsp(private val sr: Double) {
         sizzle.peak(6500.0, -10.0, 1.4, sr)    // the call path adds hiss here
         clarity.peak(2800.0, p[2].toDouble(), 0.7, sr)
         air.highShelf(7000.0, p[3].toDouble(), sr)
+        breathAir.peak(6000.0, 5.0, 0.8, sr)
+        trim2k.peak(2000.0, -2.5, 1.4, sr)
         breathBoostDb = if (p.size > 7) p[7].toDouble() else 9.0
 
         val lift = (p[4] / 100f).toDouble().coerceIn(0.0, 1.0)
@@ -217,6 +223,7 @@ class Dsp(private val sr: Double) {
             x = sizzle.process(x)
             x = clarity.process(x)
             x = air.process(x)
+            x = trim2k.process(x)
             x *= TRIM
 
             val side = sideLp.process(sideHp.process(x))
@@ -268,6 +275,10 @@ class Dsp(private val sr: Double) {
             voiceEnv = if (sa > voiceEnv) voiceAtk * voiceEnv + (1 - voiceAtk) * sa else voiceRel * voiceEnv + (1 - voiceRel) * sa
             val vDb = LN_TO_DB * ln(voiceEnv + 1e-9)
             val voiceAmt = ((vDb - floorDb - 4.0) / 8.0).coerceIn(0.0, 1.0)
+
+            // Breath texture: blend in the 6 kHz lift by how much you're talking.
+            val xb = breathAir.process(x)
+            x += (xb - x) * voiceAmt
 
             // Lift: compressor + makeup, only on your voice.
             val a = abs(x)
