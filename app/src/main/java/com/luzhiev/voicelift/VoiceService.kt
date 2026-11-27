@@ -271,12 +271,12 @@ class VoiceService : IVoiceService.Stub {
         if ((flags and Flags.ALSO_MIC) != 0) {
             // Everywhere: plain mic (voice notes, recorders, Discord on some phones), camera/video
             // (TikTok, Instagram, Snapchat), voice typing. Never the preset VoiceLift itself records with.
+            // Not MIC: VoiceLift records with MIC itself (see Flags.captureSource).
             val presets = mutableListOf(
-                MediaRecorder.AudioSource.MIC,
                 MediaRecorder.AudioSource.CAMCORDER,
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.UNPROCESSED,
             )
-            if ((flags and Flags.RAW) == 0) presets += MediaRecorder.AudioSource.UNPROCESSED
             for (pr in presets) {
                 val b = AudioAttributes.Builder()
                 AudioAttributes.Builder::class.java
@@ -284,7 +284,7 @@ class VoiceService : IVoiceService.Stub {
                     .invoke(b, pr)
                 addRule.invoke(ruleB, RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET, b.build())
             }
-            log("everywhere: also feeding mic, camera/video, voice typing, unprocessed")
+            log("everywhere: also feeding camera/video, voice typing, unprocessed")
         }
         val rule = ruleBCls.getMethod("build").invoke(ruleB)
 

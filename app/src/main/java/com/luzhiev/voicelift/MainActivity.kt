@@ -514,7 +514,7 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bottom", c).apply() }
         }
         alsoMicBox = CheckBox(this).apply {
-            text = "Everywhere: TikTok/camera, voice notes, recorders, voice typing (calls are always on)"
+            text = "Everywhere: camera/video apps (TikTok etc.) + voice typing. Calls always on."
             isChecked = prefs.getBoolean("alsoMic", false)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("alsoMic", c).apply() }
         }

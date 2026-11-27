@@ -53,6 +53,17 @@ class NearField {
     private val lowHi = 10
     private val midHi = 26
     private var nearIsA = false // Poco F6: ch1 is the mouth (bottom) mic; auto-switches if not
+    // Safety: if your voice isn't clearly louder in one mic (some mic modes give near-identical
+    // channels), the focus can't tell you from the room and would cut your voice: switch it off.
+    @Volatile var active = true
+        private set
+    private var proven = false
+    private val dRing = DoubleArray(1000)
+    private val dSort = DoubleArray(1000)
+    private var dCount = 0
+    private var dPos = 0
+    private var hops = 0
+    @Volatile private var p90 = 9.0
 
     private var floorLin = 1.0
     @Volatile var focus = 0.0
@@ -129,8 +140,27 @@ class NearField {
         // Which mic is at your mouth: the one louder in the voice band while you talk.
         // Taps and handling noise (>13 dB broadband) are ignored; hysteresis avoids flapping.
         val d = la - lb
-        if (lvl > floor + 8.0 && abs(d) < 13.0) side += 0.02 * (d - side)
+        if (lvl > floor + 8.0 && abs(d) < 13.0) {
+            side += 0.02 * (d - side)
+            dRing[dPos] = abs(d)
+            dPos = (dPos + 1) % dRing.size
+            if (dCount < dRing.size) dCount++
+        }
         if (nearIsA && side < -3.0) nearIsA = false else if (!nearIsA && side > 3.0) nearIsA = true
+        // Once your voice shows a clear difference (p90 > 5 dB over the last ~5 s) the focus is
+        // trusted for the session; if lots of sound never shows one, the focus switches off.
+        hops++
+        if (hops % 94 == 0 && dCount >= 100) {
+            System.arraycopy(dRing, 0, dSort, 0, dCount)
+            java.util.Arrays.sort(dSort, 0, dCount)
+            p90 = dSort[(dCount * 9) / 10]
+            if (p90 > 5.0) {
+                proven = true
+                active = true
+            } else if (!proven && dCount >= 1000) {
+                active = false
+            }
+        }
 
         val frIld = if (nearIsA) la - lb else lb - la
         val talking = frIld > 4.0
@@ -152,7 +182,7 @@ class NearField {
             // Top band (consonants, breath): the two mics differ less there, so also trust
             // whether your voice band says you're talking.
             if (q > midHi) t = maxOf(t, 0.8 * vf)
-            val tg = floorLin + (1.0 - floorLin) * t
+            val tg = if (active) floorLin + (1.0 - floorLin) * t else 1.0
             gain[q] = if (tg > gain[q]) 0.5 * gain[q] + 0.5 * tg else 0.85 * gain[q] + 0.15 * tg
             gsum += gain[q]
             gr[q] = (if (nearIsA) ar[q] else br[q]) * gain[q]
@@ -180,6 +210,8 @@ class NearField {
     fun describe(): String {
         val c = corr
         if (c > 0.995 && abs(side) < 0.5) return "2 mics: identical signals (phone gives only one mic here)"
+        if (!active) return String.format(java.util.Locale.US,
+            "2 mics: voice only %.0f dB louder in one mic, focus OFF (would cut your voice)", p90)
         return String.format(
             java.util.Locale.US, "2 mics: mouth=ch%d, voice %.0f dB louder there, focus %.0f%%, avg gain %.0f dB",
             if (nearIsA) 0 else 1, abs(side), focus * 100, gainDb,

@@ -16,10 +16,14 @@ object Flags {
     /** Also feed apps recording with the plain MIC preset (voice notes, recorders). */
     const val ALSO_MIC = 16
 
-    /** Mic preset VoiceLift itself records with. When ALSO_MIC is on it must not be MIC, or we'd hear ourselves. */
+    /**
+     * Mic preset VoiceLift itself records with. Always MIC (build 10's sound, both mics work):
+     * build 18 switched to VOICE_PERFORMANCE when "Everywhere" was on, and on the Poco F6 that
+     * mode is ~26 dB quieter, thinner, and its two channels barely differ, which wrecked the sound.
+     * So "Everywhere" never feeds MIC-preset apps (that would make VoiceLift hear itself).
+     */
     fun captureSource(flags: Int, unprocessedOk: Boolean): Int = when {
-        (flags and RAW) != 0 && unprocessedOk -> android.media.MediaRecorder.AudioSource.UNPROCESSED
-        (flags and ALSO_MIC) != 0 -> android.media.MediaRecorder.AudioSource.VOICE_PERFORMANCE
+        (flags and RAW) != 0 && unprocessedOk && (flags and ALSO_MIC) == 0 -> android.media.MediaRecorder.AudioSource.UNPROCESSED
         else -> android.media.MediaRecorder.AudioSource.MIC
     }
 

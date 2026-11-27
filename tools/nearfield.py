@@ -16,6 +16,7 @@ class NearField:
         self.base = np.zeros(K); self.g = np.ones(K)
         self.floor_lin = 10 ** (-30 * focus / 20)
         self.ring = []; self.side = -6.0; self.near_a = False   # Poco F6: ch1 is the mouth (bottom) mic
+        self.dring = []; self.hops = 0; self.active = True; self.p90 = 9.0; self.proven = False
         self.log = []
     def frame(self, a, b):
         A = np.fft.rfft(a * self.win); B = np.fft.rfft(b * self.win)
@@ -27,6 +28,13 @@ class NearField:
         d = la - lb
         if lvl > floor + 8 and abs(d) < 13:
             self.side += 0.02 * (d - self.side)
+            self.dring.append(abs(d)); self.dring = self.dring[-1000:]
+        # safety: is your voice clearly louder in one mic? (p90 of the level difference, last ~5 s)
+        self.hops += 1
+        if self.hops % 94 == 0 and len(self.dring) >= 100:
+            self.p90 = float(np.percentile(self.dring, 90))
+            if self.p90 > 5: self.proven = True; self.active = True
+            elif not self.proven and len(self.dring) >= 1000: self.active = False
         if self.near_a and self.side < -3: self.near_a = False
         elif not self.near_a and self.side > 3: self.near_a = True
         X, Pn, Pf = (A, pa, pb) if self.near_a else (B, pb, pa)
@@ -38,9 +46,9 @@ class NearField:
         t = np.clip((ild - self.base - self.lo_db) / self.w_db, 0, 1)
         vf = np.clip((fr - 3) / 4, 0, 1)
         t[self.hi] = np.maximum(t[self.hi], 0.5 * vf)
-        tg = self.floor_lin + (1 - self.floor_lin) * t
+        tg = self.floor_lin + (1 - self.floor_lin) * t if self.active else np.ones_like(t)
         self.g = np.where(tg > self.g, 0.5 * self.g + 0.5 * tg, 0.85 * self.g + 0.15 * tg)
-        self.log.append((X.copy(), self.g.copy(), self.side if not self.near_a else 99))
+        self.log.append((X.copy(), self.g.copy(), self.side if not self.near_a else 99, self.active, self.p90))
         return np.fft.irfft(X * self.g) * self.win
 
 def run(a, b, sr=48000, focus=0.8):
