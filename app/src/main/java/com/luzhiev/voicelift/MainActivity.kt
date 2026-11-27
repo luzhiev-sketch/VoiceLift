@@ -64,6 +64,7 @@ class MainActivity : Activity() {
     private lateinit var alsoMicBox: CheckBox
     private lateinit var bypassBox: CheckBox
     private lateinit var rawBox2: CheckBox
+    private lateinit var gapBox: CheckBox
     private lateinit var testInfo: TextView
     @Volatile private var testBusy = false
     private var testClip: ShortArray? = null
@@ -225,6 +226,7 @@ class MainActivity : Activity() {
         if (alsoMicBox.isChecked) f = f or Flags.ALSO_MIC
         if (bypassBox.isChecked) f = f or Flags.BYPASS_FILTER
         if (rawBox2.isChecked) f = f or Flags.PASSTHROUGH
+        if (gapBox.isChecked) f = f or Flags.GAPCUT
         return f
     }
 
@@ -532,11 +534,17 @@ class MainActivity : Activity() {
         }
         root.addView(bypassBox)
         rawBox2 = CheckBox(this).apply {
-            text = "TEST: no VoiceLift processing (your bare mouth mic, no presets)"
+            text = "PURE: no VoiceLift processing (your bare mouth mic)"
             isChecked = prefs.getBoolean("passthrough", false)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("passthrough", c).apply() }
         }
         root.addView(rawBox2)
+        gapBox = CheckBox(this).apply {
+            text = "Light background cut, only between your words (with the box above)"
+            isChecked = prefs.getBoolean("gapcut", false)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("gapcut", c).apply() }
+        }
+        root.addView(gapBox)
         root.addView(TextView(this).apply {
             text = "Checkbox changes apply on the next Start. Sliders apply live."
             textSize = 12f

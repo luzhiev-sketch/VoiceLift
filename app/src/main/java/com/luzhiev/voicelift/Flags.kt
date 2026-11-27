@@ -22,6 +22,9 @@ object Flags {
     /** Listening test: send the mouth mic to call apps untouched (no VoiceLift processing at all). */
     const val PASSTHROUGH = 64
 
+    /** With PASSTHROUGH: lower room/PC sound only between your words (voice and breaths untouched). */
+    const val GAPCUT = 128
+
     /**
      * Mic preset VoiceLift itself records with. Always MIC (build 10's sound, both mics work):
      * build 18 switched to VOICE_PERFORMANCE when "Everywhere" was on, and on the Poco F6 that

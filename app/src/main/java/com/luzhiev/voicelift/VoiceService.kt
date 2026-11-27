@@ -69,6 +69,7 @@ class VoiceService : IVoiceService.Stub {
     @Volatile private var silentBlocks = 0L
     @Volatile private var errors = 0L
     @Volatile private var bypass: FilterBypass? = null
+    @Volatile private var gap: GapCut? = null
     @Volatile private var bypassThread: Thread? = null
     @Volatile private var stereo = false
     @Volatile private var near: NearField? = null
@@ -194,7 +195,11 @@ class VoiceService : IVoiceService.Stub {
             }, "VoiceLift-bypass").also { it.start() }
         }
         if ((f and Flags.PASSTHROUGH) != 0) {
-            log("RAW TEST: VoiceLift processing OFF, call apps get the mouth mic untouched")
+            log("PURE: VoiceLift processing OFF, call apps get the mouth mic untouched")
+            if ((f and Flags.GAPCUT) != 0) {
+                gap = GapCut(SR.toDouble())
+                log("light background cut: only between your words (-10 dB)")
+            }
         }
         log("RUNNING. Call apps now hear VoiceLift.")
         return status()
@@ -263,6 +268,7 @@ class VoiceService : IVoiceService.Stub {
             sb.append(String.format(Locale.US, "in %.0f dB   out %.0f dB\n", inDb, outDb))
             sb.append("blocks $blocks   silent $silentBlocks   errors $errors\n")
             bypass?.let { sb.append(it.summary).append('\n') }
+            gap?.let { sb.append(if (it.cutting) "background cut: cutting (you're quiet)\n" else "background cut: open (you're talking)\n") }
             val nf = near
             sb.append(if (stereo && nf != null) nf.describe() else "1 mic (no close-voice focus)").append('\n')
         } else {
@@ -557,7 +563,9 @@ class VoiceService : IVoiceService.Stub {
                     got = r / 2
                     for (i in 0 until got) keepRaw(sbuf[2 * i], sbuf[2 * i + 1])
                     if ((flags and Flags.PASSTHROUGH) != 0) {
-                        for (i in 0 until got) buf[i] = sbuf[2 * i + 1] // mouth mic (ch1), untouched
+                        val gc = gap
+                        if (gc != null) gc.process(sbuf, got, buf)
+                        else for (i in 0 until got) buf[i] = sbuf[2 * i + 1] // mouth mic (ch1), untouched
                     } else {
                         near?.process(sbuf, got, buf)
                     }
@@ -624,6 +632,7 @@ class VoiceService : IVoiceService.Stub {
         bypassThread = null
         bypass?.releaseAll()
         bypass = null
+        gap = null
         stereo = false
         near = null
         track?.let {
