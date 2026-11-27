@@ -71,6 +71,10 @@ class VoiceService : IVoiceService.Stub {
     @Volatile private var bypass: FilterBypass? = null
     @Volatile private var gap: GapCut? = null
     @Volatile private var gold: Gold? = null
+    @Volatile private var checkFeedback = false
+    @Volatile private var feedbackFail = false
+    private var fbBlocks = 0
+    private var fbSame = 0
     @Volatile private var bypassThread: Thread? = null
     @Volatile private var stereo = false
     @Volatile private var near: NearField? = null
@@ -109,6 +113,8 @@ class VoiceService : IVoiceService.Stub {
     }
 
     override fun start(p: FloatArray?, f: Int): String {
+        feedbackFail = false
+        checkFeedback = false
         stopInternal()
         if (p != null && p.size >= 6) params = p.copyOf()
         paramsVersion++
@@ -196,7 +202,7 @@ class VoiceService : IVoiceService.Stub {
             }, "VoiceLift-bypass").also { it.start() }
         }
         if ((f and Flags.PASSTHROUGH) != 0) {
-            log("PURE: VoiceLift processing OFF, call apps get the mouth mic untouched")
+            log("pure path: your mouth mic (no build-10 processing)")
             if ((f and Flags.GAPCUT) != 0) {
                 gap = GapCut(SR.toDouble())
                 log("light background cut: only between your words (-10 dB)")
@@ -277,7 +283,12 @@ class VoiceService : IVoiceService.Stub {
             bypass?.let { sb.append(it.summary).append('\n') }
             gap?.let { sb.append(if (it.cutting) "background cut: cutting (you're quiet)\n" else "background cut: open (you're talking)\n") }
             val nf = near
-            sb.append(if (stereo && nf != null) nf.describe() else "1 mic (no close-voice focus)").append('\n')
+            if (feedbackFail) sb.append("VOICE MESSAGES MODE FAILED on this phone: untick it and Start again\n")
+            if ((flags and Flags.PASSTHROUGH) == 0) {
+                sb.append(if (stereo && nf != null) nf.describe() else "1 mic (no close-voice focus)").append('\n')
+            } else if (stereo && nf != null) {
+                sb.append("mouth mic: ch1, your voice ${nf.voiceDiffDb()} dB louder there\n")
+            }
         } else {
             sb.append("○ stopped\n")
         }
@@ -320,6 +331,23 @@ class VoiceService : IVoiceService.Stub {
                 addRule.invoke(ruleB, RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET, b.build())
             }
             log("everywhere: also feeding camera/video, voice typing, unprocessed")
+        }
+        if ((flags and Flags.VOICENOTES) != 0) {
+            // Plain-mic apps (voice messages, recorders) use MIC, which VoiceLift itself records with.
+            // Only safe if VoiceLift's own uid is excluded from the mix; otherwise skip it entirely.
+            try {
+                ruleBCls.getMethod("excludeMixRule", Int::class.javaPrimitiveType, Any::class.java)
+                    .invoke(ruleB, RULE_MATCH_UID, Process.myUid())
+                val b = AudioAttributes.Builder()
+                AudioAttributes.Builder::class.java
+                    .getMethod("setCapturePreset", Int::class.javaPrimitiveType)
+                    .invoke(b, MediaRecorder.AudioSource.MIC)
+                addRule.invoke(ruleB, RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET, b.build())
+                log("voice messages: also feeding plain-mic apps (VoiceLift itself excluded)")
+                checkFeedback = true
+            } catch (t: Throwable) {
+                log("voice messages: not possible on this phone (${t.msg()})")
+            }
         }
         val rule = ruleBCls.getMethod("build").invoke(ruleB)
 
@@ -517,6 +545,8 @@ class VoiceService : IVoiceService.Stub {
         val buf = FloatArray(n)
         val sbuf = FloatArray(n * 2)
         val vbuf = FloatArray(n)
+        fbBlocks = 0
+        fbSame = 0
         rawPos = 0; rawFilled = false
         val out = ShortArray(n * 2)
         val tone = (flags and Flags.TONE) != 0
@@ -574,6 +604,29 @@ class VoiceService : IVoiceService.Stub {
                     }
                     got = r / 2
                     for (i in 0 until got) keepRaw(sbuf[2 * i], sbuf[2 * i + 1])
+                    if (checkFeedback) {
+                        // If VoiceLift is fed its own output, both channels become identical copies.
+                        var sab = 0.0; var saa = 0.0; var sbb = 0.0
+                        for (i in 0 until got) {
+                            val x = sbuf[2 * i].toDouble(); val y = sbuf[2 * i + 1].toDouble()
+                            sab += x * y; saa += x * x; sbb += y * y
+                        }
+                        if (saa > 1e-6 * got) {
+                            fbBlocks++
+                            if (sab / Math.sqrt(saa * sbb + 1e-20) > 0.999) fbSame++
+                        }
+                        if (fbBlocks >= 100) {
+                            checkFeedback = false
+                            if (fbSame > 80) {
+                                feedbackFail = true
+                                log("VOICE MESSAGES MODE FAILED: VoiceLift was hearing itself. Stopping; untick it.")
+                                running = false
+                                Thread { stopInternal() }.start()
+                            } else {
+                                log("voice messages mode ok (VoiceLift hears the real mics)")
+                            }
+                        }
+                    }
                     if ((flags and Flags.PASSTHROUGH) != 0) {
                         val gc = gap
                         if (gc != null) gc.process(sbuf, got, buf, vbuf)
@@ -682,6 +735,7 @@ class VoiceService : IVoiceService.Stub {
     companion object {
         private const val SR = 48000
         private const val RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET = 2 // 0x1 shl 1
+        private const val RULE_MATCH_UID = 4 // 0x1 shl 2
         private const val ROUTE_FLAG_LOOP_BACK = 2 // 0x1 shl 1
         private const val USAGE_VIRTUAL_SOURCE = 15
     }

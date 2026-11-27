@@ -28,6 +28,9 @@ object Flags {
     /** With PASSTHROUGH: his gold tone (less nasal, deeper, light layers + sparkle). */
     const val GOLD = 256
 
+    /** Experimental: also feed plain-mic apps (Messenger voice messages, recorders), excluding VoiceLift itself. */
+    const val VOICENOTES = 512
+
     /**
      * Mic preset VoiceLift itself records with. Always MIC (build 10's sound, both mics work):
      * build 18 switched to VOICE_PERFORMANCE when "Everywhere" was on, and on the Poco F6 that

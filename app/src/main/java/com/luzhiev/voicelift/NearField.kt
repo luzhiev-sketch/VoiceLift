@@ -212,6 +212,8 @@ class NearField {
         java.util.Arrays.fill(ola, n - h, n, 0.0)
     }
 
+    fun voiceDiffDb(): Int = p90.toInt()
+
     fun describe(): String {
         val c = corr
         if (c > 0.995 && abs(side) < 0.5) return "2 mics: identical signals (phone gives only one mic here)"

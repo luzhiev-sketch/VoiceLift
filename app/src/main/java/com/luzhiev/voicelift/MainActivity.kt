@@ -69,6 +69,7 @@ class MainActivity : Activity() {
     private lateinit var rawBox2: CheckBox
     private lateinit var gapBox: CheckBox
     private lateinit var goldBox: CheckBox
+    private lateinit var notesBox: CheckBox
     private lateinit var testInfo: TextView
     @Volatile private var testBusy = false
     private var testClip: ShortArray? = null
@@ -232,6 +233,7 @@ class MainActivity : Activity() {
         if (rawBox2.isChecked) f = f or Flags.PASSTHROUGH
         if (gapBox.isChecked) f = f or Flags.GAPCUT
         if (goldBox.isChecked) f = f or Flags.GOLD
+        if (notesBox.isChecked) f = f or Flags.VOICENOTES
         return f
     }
 
@@ -517,8 +519,14 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("alsoMic", false)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("alsoMic", c).apply() }
         }
+        notesBox = CheckBox(this).apply {
+            text = "Voice messages & recorders too (experimental: Messenger voice messages)"
+            isChecked = prefs.getBoolean("voiceNotes", false)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("voiceNotes", c).apply() }
+        }
         root.addView(goldBox)
         root.addView(alsoMicBox)
+        root.addView(notesBox)
         root.addView(TextView(this).apply {
             text = "Switch changes apply on the next Start."
             textSize = 12f
