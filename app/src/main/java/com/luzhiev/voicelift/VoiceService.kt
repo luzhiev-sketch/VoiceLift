@@ -193,6 +193,9 @@ class VoiceService : IVoiceService.Stub {
                 b.releaseAll()
             }, "VoiceLift-bypass").also { it.start() }
         }
+        if ((f and Flags.PASSTHROUGH) != 0) {
+            log("RAW TEST: VoiceLift processing OFF, call apps get the mouth mic untouched")
+        }
         log("RUNNING. Call apps now hear VoiceLift.")
         return status()
     }
@@ -553,7 +556,11 @@ class VoiceService : IVoiceService.Stub {
                     }
                     got = r / 2
                     for (i in 0 until got) keepRaw(sbuf[2 * i], sbuf[2 * i + 1])
-                    near?.process(sbuf, got, buf)
+                    if ((flags and Flags.PASSTHROUGH) != 0) {
+                        for (i in 0 until got) buf[i] = sbuf[2 * i + 1] // mouth mic (ch1), untouched
+                    } else {
+                        near?.process(sbuf, got, buf)
+                    }
                 } else {
                     got = record?.read(buf, 0, n, AudioRecord.READ_BLOCKING) ?: -1
                     if (got <= 0) {
@@ -567,7 +574,7 @@ class VoiceService : IVoiceService.Stub {
 
                 inDb = levelDb(buf, got)
                 if (inDb < -90f) silentBlocks++
-                if (!tone) dsp.process(buf, got)
+                if (!tone && (flags and Flags.PASSTHROUGH) == 0) dsp.process(buf, got)
                 outDb = levelDb(buf, got)
 
                 for (i in 0 until got) {

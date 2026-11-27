@@ -63,6 +63,7 @@ class MainActivity : Activity() {
     private lateinit var bottomBox: CheckBox
     private lateinit var alsoMicBox: CheckBox
     private lateinit var bypassBox: CheckBox
+    private lateinit var rawBox2: CheckBox
     private lateinit var testInfo: TextView
     @Volatile private var testBusy = false
     private var testClip: ShortArray? = null
@@ -223,6 +224,7 @@ class MainActivity : Activity() {
         if (bottomBox.isChecked) f = f or Flags.BOTTOM_MIC
         if (alsoMicBox.isChecked) f = f or Flags.ALSO_MIC
         if (bypassBox.isChecked) f = f or Flags.BYPASS_FILTER
+        if (rawBox2.isChecked) f = f or Flags.PASSTHROUGH
         return f
     }
 
@@ -529,6 +531,12 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bypass", c).apply() }
         }
         root.addView(bypassBox)
+        rawBox2 = CheckBox(this).apply {
+            text = "TEST: no VoiceLift processing (your bare mouth mic, no presets)"
+            isChecked = prefs.getBoolean("passthrough", false)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("passthrough", c).apply() }
+        }
+        root.addView(rawBox2)
         root.addView(TextView(this).apply {
             text = "Checkbox changes apply on the next Start. Sliders apply live."
             textSize = 12f
