@@ -1,7 +1,9 @@
 package com.luzhiev.voicelift
 
 import android.annotation.SuppressLint
+import android.content.AttributionSource
 import android.content.Context
+import android.content.ContextWrapper
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -10,10 +12,14 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import org.lsposed.hiddenapibypass.HiddenApiBypass
+import java.io.InputStream
 import java.lang.reflect.InvocationTargetException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -52,6 +58,7 @@ class VoiceService : IVoiceService.Stub {
     private var track: AudioTrack? = null
     private var record: AudioRecord? = null
     private var audio: AudioManager? = null
+    @Volatile private var pipeIn: InputStream? = null
 
     @Volatile private var params = FloatArray(6)
     @Volatile private var paramsVersion = 0
@@ -139,16 +146,24 @@ class VoiceService : IVoiceService.Stub {
             return status()
         }
 
-        if ((f and Flags.TONE) == 0) {
+        if ((f and Flags.TONE) != 0) {
+            log("test tone mode: injecting beeps, mic not used")
+        } else if ((f and Flags.APP_CAPTURE) != 0) {
+            if (pipeIn == null) {
+                log("MIC CAPTURE FAILED: app mic pipe not attached")
+                stopInternal()
+                return status()
+            }
+            log("mic: captured by the VoiceLift app (pipe)")
+        } else {
             try {
-                openRecord(ctx, am)
+                shellPrep()
+                openRecord(ShellContext(ctx), am)
             } catch (t: Throwable) {
                 log("MIC CAPTURE FAILED: ${t.msg()}")
                 stopInternal()
                 return status()
             }
-        } else {
-            log("test tone mode: injecting a hum, mic not used")
         }
 
         running = true
@@ -159,7 +174,51 @@ class VoiceService : IVoiceService.Stub {
 
     override fun stop() {
         stopInternal()
+        closePipe()
         log("stopped, normal mic restored")
+    }
+
+    override fun attachPipe(pfd: ParcelFileDescriptor?) {
+        closePipe()
+        if (pfd != null) {
+            pipeIn = ParcelFileDescriptor.AutoCloseInputStream(pfd)
+            log("app mic pipe attached")
+        }
+    }
+
+    private fun closePipe() {
+        try {
+            pipeIn?.close()
+        } catch (_: Throwable) {
+        }
+        pipeIn = null
+    }
+
+    /** Make sure the shell identity is allowed to record. Harmless if already allowed. */
+    private fun shellPrep() {
+        for (cmd in listOf(
+            "pm grant com.android.shell android.permission.RECORD_AUDIO",
+            "appops set com.android.shell RECORD_AUDIO allow",
+        )) {
+            try {
+                val p = Runtime.getRuntime().exec(arrayOf("sh", "-c", "$cmd 2>&1"))
+                val out = p.inputStream.bufferedReader().readText().trim()
+                p.waitFor()
+                if (out.isNotEmpty()) log("${cmd.substringBefore(' ')}: ${out.take(90)}")
+            } catch (t: Throwable) {
+                log("$cmd failed: ${t.msg()}")
+            }
+        }
+    }
+
+    /** Context that tells the audio system we are com.android.shell (uid 2000), which we really are. */
+    private class ShellContext(base: Context) : ContextWrapper(base) {
+        private val attribution = AttributionSource.Builder(Process.myUid())
+            .setPackageName("com.android.shell")
+            .build()
+
+        override fun getOpPackageName(): String = "com.android.shell"
+        override fun getAttributionSource(): AttributionSource = attribution
     }
 
     override fun setParams(p: FloatArray?) {
@@ -305,7 +364,7 @@ class VoiceService : IVoiceService.Stub {
         r.startRecording()
         if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
             r.release()
-            throw IllegalStateException("mic did not start recording")
+            throw IllegalStateException("mic did not start recording (as ${ctx.opPackageName})")
         }
         record = r
         log("mic ok, source=${if (raw) "UNPROCESSED" else "MIC"} (unprocessed supported=$unprocessedOk)")
@@ -324,8 +383,12 @@ class VoiceService : IVoiceService.Stub {
         val buf = FloatArray(n)
         val out = ShortArray(n * 2)
         val tone = (flags and Flags.TONE) != 0
+        val fromPipe = !tone && (flags and Flags.APP_CAPTURE) != 0
+        val pipeBytes = ByteArray(n * 4)
+        val pipeFloats = ByteBuffer.wrap(pipeBytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
         var phase = 0.0
-        val step = 2.0 * PI * 220.0 / SR
+        var toneSample = 0L
+        val step = 2.0 * PI * 440.0 / SR
 
         while (running) {
             try {
@@ -335,11 +398,32 @@ class VoiceService : IVoiceService.Stub {
                 }
                 val got: Int
                 if (tone) {
+                    // Beep 0.25 s on / 0.35 s off: noise filters remove steady hums, not beeps.
                     for (i in 0 until n) {
-                        buf[i] = (0.25 * sin(phase) + 0.1 * sin(2 * phase)).toFloat()
+                        val pos = toneSample % (SR * 6 / 10)
+                        val on = pos < SR / 4
+                        buf[i] = if (on) (0.35 * sin(phase) + 0.15 * sin(2 * phase) + 0.08 * sin(3 * phase)).toFloat() else 0f
                         phase += step
                         if (phase > 2 * PI) phase -= 2 * PI
+                        toneSample++
                     }
+                    got = n
+                } else if (fromPipe) {
+                    val input = pipeIn
+                    var off = 0
+                    while (input != null && off < pipeBytes.size) {
+                        val r = input.read(pipeBytes, off, pipeBytes.size - off)
+                        if (r < 0) break
+                        off += r
+                    }
+                    if (off < pipeBytes.size) {
+                        errors++
+                        if (errors % 50 == 1L) log("app mic pipe closed (open VoiceLift and tap Start)")
+                        SystemClock.sleep(50)
+                        continue
+                    }
+                    pipeFloats.rewind()
+                    pipeFloats.get(buf, 0, n)
                     got = n
                 } else {
                     got = record?.read(buf, 0, n, AudioRecord.READ_BLOCKING) ?: -1

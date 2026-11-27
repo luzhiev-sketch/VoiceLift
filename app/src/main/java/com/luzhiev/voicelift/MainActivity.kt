@@ -1,7 +1,9 @@
 package com.luzhiev.voicelift
 
+import android.Manifest
 import android.app.Activity
 import android.content.ComponentName
+import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.Typeface
@@ -9,6 +11,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -193,20 +196,67 @@ class MainActivity : Activity() {
             refreshShizuku()
             return
         }
-        statusText.text = "Starting…"
         val p = values.copyOf()
         val f = flags()
+        val tone = (f and Flags.TONE) != 0
+        val appCapture = prefs.getBoolean("appCapture", false)
+        if (!tone && appCapture && !hasMicPermission()) {
+            requestMic()
+            statusText.text = "Allow the mic permission, then tap Start again."
+            return
+        }
+        statusText.text = "Starting…"
         Thread {
-            val r = try {
-                s.start(p, f)
+            var r: String
+            try {
+                if (!tone && appCapture) {
+                    r = startWithAppCapture(s, p, f)
+                } else {
+                    stopService(Intent(this, CaptureService::class.java))
+                    r = s.start(p, f)
+                    if (!tone && r.contains("MIC CAPTURE FAILED")) {
+                        // Shell couldn't record: switch to recording in the app from now on.
+                        prefs.edit().putBoolean("appCapture", true).apply()
+                        if (hasMicPermission()) {
+                            r = startWithAppCapture(s, p, f)
+                        } else {
+                            runOnUiThread { requestMic() }
+                            r += "\n>> Switching to app mic mode. Allow the mic permission, then tap Start again."
+                        }
+                    }
+                }
             } catch (t: Throwable) {
-                "Start error: $t"
+                r = "Start error: $t"
             }
             runOnUiThread { statusText.text = r }
         }.start()
     }
 
+    private fun startWithAppCapture(s: IVoiceService, p: FloatArray, f: Int): String {
+        val pipe = ParcelFileDescriptor.createPipe()
+        CapturePipe.out = pipe[1]
+        CapturePipe.flags = f
+        s.attachPipe(pipe[0])
+        pipe[0].close()
+        val r = s.start(p, f or Flags.APP_CAPTURE)
+        if (r.contains("RUNNING")) {
+            startForegroundService(Intent(this, CaptureService::class.java))
+        }
+        return r
+    }
+
+    private fun hasMicPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun requestMic() {
+        requestPermissions(
+            arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS),
+            7,
+        )
+    }
+
     private fun stopEngine() {
+        stopService(Intent(this, CaptureService::class.java))
         val s = service ?: return
         Thread {
             try {
@@ -254,7 +304,7 @@ class MainActivity : Activity() {
         root.addView(TextView(this).apply {
             text = "Makes call apps hear a fuller version of your voice.\n\n" +
                 "First test: tick 'Test tone', tap Start, then call your other phone on Discord or Messenger. " +
-                "If the other phone hears a hum instead of you, routing works. " +
+                "If the other phone hears beeping instead of you, routing works. " +
                 "Then untick it and tap Start again for your real voice.\n\n" +
                 "Use earpiece mode (not speaker) so the other person doesn't hear an echo."
             textSize = 14f

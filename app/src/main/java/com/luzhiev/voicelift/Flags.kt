@@ -9,4 +9,7 @@ object Flags {
 
     /** Prefer the bottom mic (the one next to the USB-C port). */
     const val BOTTOM_MIC = 4
+
+    /** Mic is recorded by the VoiceLift app itself and streamed to the engine over a pipe. */
+    const val APP_CAPTURE = 8
 }

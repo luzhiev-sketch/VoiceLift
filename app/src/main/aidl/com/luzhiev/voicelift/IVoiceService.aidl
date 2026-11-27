@@ -16,4 +16,7 @@ interface IVoiceService {
     void setParams(in float[] params) = 4;
 
     String status() = 5;
+
+    // Read end of a pipe carrying 48 kHz mono float PCM recorded by the app.
+    void attachPipe(in ParcelFileDescriptor pfd) = 6;
 }

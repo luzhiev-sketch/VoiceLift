@@ -24,7 +24,7 @@ The call app may still run the phone's own filter on top. Your voice reaches it 
 ## Test
 
 1. Tick **Test tone** and tap **Start**.
-2. Call your second phone. If it hears a hum, routing works.
+2. Call your second phone. If it hears beeping, routing works.
 3. Untick **Test tone** and tap **Start** again. You're live with your processed voice.
 4. Tap **Stop** to go back to the normal mic.
 5. Use earpiece mode, not speaker, to avoid echo.
