@@ -17,7 +17,9 @@ import kotlin.math.sqrt
  * background stays down even while you talk, not only between words.
  *
  * STFT 512 / hop 256, sqrt-Hann in and out (perfect reconstruction).
- * Latency 512 samples (10.7 ms). Mirrored by tools/nearfield.py.
+ * Measured on his phone (raw 2-mic save): his voice is ~9 dB louder in ch1 below
+ * 1 kHz, ~4-6 dB above; PC music ~0 dB. Latency 512 samples (10.7 ms).
+ * Mirrored by tools/nearfield.py.
  */
 class NearField {
     private val n = 512
@@ -46,12 +48,18 @@ class NearField {
     private val lvlRing = DoubleArray(375) { Double.NaN } // ~2 s of hops
     private var lvlPos = 0
 
+    // Bins (48 kHz, 512 FFT = 93.75 Hz each): voice body 80-1000 Hz, mid 1-2.5 kHz, top from 2.5 kHz.
+    private val lowLo = 1
+    private val lowHi = 10
+    private val midHi = 26
+    private var nearIsA = false // Poco F6: ch1 is the mouth (bottom) mic; auto-switches if not
+
     private var floorLin = 1.0
     @Volatile var focus = 0.0
         private set
 
     // Diagnostics
-    @Volatile var side = 0.0 // > 0: channel 0 is the mouth mic (dB, while talking)
+    @Volatile var side = -6.0 // ch0 minus ch1 level in the voice band while talking (dB)
         private set
     @Volatile var corr = 0.0
         private set
@@ -98,26 +106,35 @@ class NearField {
         corr += 0.02 * (sab / (sqrt(saa * sbb) + 1e-20) - corr)
         fftInPlace(re, im, false)
 
-        var ea = 0.0
-        var eb = 0.0
         // Separate the two mics' spectra.
+        var lowA = 0.0
+        var lowB = 0.0
         for (q in 0 until k) {
             val nq = (n - q) and (n - 1)
             val zr = re[q]; val zi = im[q]; val cr = re[nq]; val ci = -im[nq]
             ar[q] = 0.5 * (zr + cr); ai[q] = 0.5 * (zi + ci)
             br[q] = 0.5 * (zi - ci); bi[q] = -0.5 * (zr - cr)
-            ea += ar[q] * ar[q] + ai[q] * ai[q]
-            eb += br[q] * br[q] + bi[q] * bi[q]
+            if (q in lowLo..lowHi) {
+                lowA += ar[q] * ar[q] + ai[q] * ai[q]
+                lowB += br[q] * br[q] + bi[q] * bi[q]
+            }
         }
-        val la = 10.0 * log10(ea + 1e-12)
-        val lb = 10.0 * log10(eb + 1e-12)
+        val la = 10.0 * log10(lowA + 1e-12)
+        val lb = 10.0 * log10(lowB + 1e-12)
         val lvl = maxOf(la, lb)
         lvlRing[lvlPos] = lvl
         lvlPos = (lvlPos + 1) % lvlRing.size
         var floor = Double.MAX_VALUE
         for (v in lvlRing) if (!v.isNaN() && v < floor) floor = v
-        if (lvl > floor + 20.0) side += 0.02 * ((la - lb).coerceIn(-20.0, 20.0) - side)
-        val nearIsA = side >= 0.0
+        // Which mic is at your mouth: the one louder in the voice band while you talk.
+        // Taps and handling noise (>13 dB broadband) are ignored; hysteresis avoids flapping.
+        val d = la - lb
+        if (lvl > floor + 8.0 && abs(d) < 13.0) side += 0.02 * (d - side)
+        if (nearIsA && side < -3.0) nearIsA = false else if (!nearIsA && side > 3.0) nearIsA = true
+
+        val frIld = if (nearIsA) la - lb else lb - la
+        val talking = frIld > 4.0
+        val vf = ((frIld - 3.0) / 4.0).coerceIn(0.0, 1.0)
 
         var gsum = 0.0
         for (q in 0 until k) {
@@ -126,9 +143,15 @@ class NearField {
             pn[q] = 0.3 * pn[q] + 0.7 * (if (nearIsA) pa else pb)
             pf[q] = 0.3 * pf[q] + 0.7 * (if (nearIsA) pb else pa)
             val ild = 10.0 * log10(pn[q] / pf[q])
-            // Far sounds are the low end of the level difference: track it per bin.
-            base[q] += (if (ild < base[q]) 0.05 else 0.002) * (ild - base[q])
-            val t = ((ild - base[q] - 3.0) / 3.0).coerceIn(0.0, 1.0)
+            // How far sounds land on the two mics, learned while you're not talking.
+            if (!talking) base[q] += 0.02 * (ild - base[q])
+            val mid = q > lowHi && q <= midHi
+            val lo = if (mid) 1.0 else 3.0
+            val w = if (mid) 3.0 else 4.0
+            var t = ((ild - base[q] - lo) / w).coerceIn(0.0, 1.0)
+            // Top band (consonants, breath): the two mics differ less there, so also trust
+            // whether your voice band says you're talking.
+            if (q > midHi) t = maxOf(t, 0.8 * vf)
             val tg = floorLin + (1.0 - floorLin) * t
             gain[q] = if (tg > gain[q]) 0.5 * gain[q] + 0.5 * tg else 0.85 * gain[q] + 0.15 * tg
             gsum += gain[q]
@@ -158,8 +181,8 @@ class NearField {
         val c = corr
         if (c > 0.995 && abs(side) < 0.5) return "2 mics: identical signals (phone gives only one mic here)"
         return String.format(
-            java.util.Locale.US, "2 mics: mouth=ch%d, voice %.0f dB louder, corr %.2f, focus %.0f%%, avg gain %.0f dB",
-            if (side >= 0) 0 else 1, abs(side), c, focus * 100, gainDb,
+            java.util.Locale.US, "2 mics: mouth=ch%d, voice %.0f dB louder there, focus %.0f%%, avg gain %.0f dB",
+            if (nearIsA) 0 else 1, abs(side), focus * 100, gainDb,
         )
     }
 }

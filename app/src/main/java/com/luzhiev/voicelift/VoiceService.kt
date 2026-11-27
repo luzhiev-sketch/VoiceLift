@@ -429,7 +429,7 @@ class VoiceService : IVoiceService.Stub {
         return try {
             val end = rawPos
             val total = if (rawFilled) rawRing.size else end
-            if (total < SR * 2) return "not enough audio yet: tap Start and talk for a few seconds"
+            if (total < SR * 2) return if (running) "Talk a few more seconds, then tap again" else "VoiceLift is stopped: tap Start, talk ~15 s, then tap this while it is still running"
             val pcm = ShortArray(total)
             if (rawFilled) {
                 System.arraycopy(rawRing, end, pcm, 0, rawRing.size - end)

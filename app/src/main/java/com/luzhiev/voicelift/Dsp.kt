@@ -360,7 +360,7 @@ class Dsp(private val sr: Double) {
 
     companion object {
         /** in, depth, clarity, air, lift, out, cut, breath, focus (used by NearField) */
-        val DEFAULTS = floatArrayOf(0f, 28f, 0f, 2f, 30f, 0f, 50f, 9f, 70f)
+        val DEFAULTS = floatArrayOf(0f, 28f, 0f, 2f, 30f, 0f, 50f, 9f, 80f)
         private const val TRIM = 0.7079457843841379 // -3 dB headroom for the bass
         private const val LN_TO_DB = 8.685889638065035 // 20 / ln(10)
         fun dbToLin(db: Double): Double = exp(db * 0.11512925464970229) // ln(10)/20

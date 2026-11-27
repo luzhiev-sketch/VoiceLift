@@ -1,49 +1,51 @@
-"""Two-mic near-field focus (prototype mirrored by NearField.kt)."""
+"""Two-mic close-voice focus: streaming mirror of NearField.kt (build 10)."""
 import numpy as np
 
 class NearField:
-    def __init__(self, sr, focus=0.6):
-        self.N = 512; self.H = 256
+    def __init__(self, sr=48000, focus=0.8):
+        self.N, self.H = 512, 256
         n = np.arange(self.N)
-        self.win = np.sqrt(0.5 - 0.5 * np.cos(2 * np.pi * n / self.N))  # sqrt periodic Hann, COLA at 50%
+        self.win = np.sqrt(0.5 - 0.5 * np.cos(2 * np.pi * n / self.N))
         K = self.N // 2 + 1
+        f = np.arange(K) * sr / self.N
+        self.low = (f >= 80) & (f < 1000)
+        self.mid = (f >= 1000) & (f < 2500)
+        self.hi = f >= 2500
+        self.lo_db = np.where(self.mid, 1.0, 3.0); self.w_db = np.where(self.mid, 3.0, 4.0)
         self.pn = np.full(K, 1e-10); self.pf = np.full(K, 1e-10)
-        self.base = np.zeros(K); self.gains = []; self.g = np.ones(K)
+        self.base = np.zeros(K); self.g = np.ones(K)
         self.floor_lin = 10 ** (-30 * focus / 20)
-        self.lvl_ring = []; self.floor_db = -80.0
-        self.side = 0.0  # >0: channel 0 is the mouth mic
-        self.frames = 0
+        self.ring = []; self.side = -6.0; self.near_a = False   # Poco F6: ch1 is the mouth (bottom) mic
+        self.log = []
     def frame(self, a, b):
-        """a, b: N samples of both mics. Returns processed N samples (windowed for OLA) of the near mic."""
         A = np.fft.rfft(a * self.win); B = np.fft.rfft(b * self.win)
         pa = np.abs(A) ** 2 + 1e-12; pb = np.abs(B) ** 2 + 1e-12
-        la, lb = 10 * np.log10(pa.sum()), 10 * np.log10(pb.sum())
+        la, lb = 10 * np.log10(pa[self.low].sum()), 10 * np.log10(pb[self.low].sum())
         lvl = max(la, lb)
-        self.lvl_ring.append(lvl); self.lvl_ring = self.lvl_ring[-375:]  # ~2 s of hops
-        self.floor_db = min(self.lvl_ring)
-        if lvl > self.floor_db + 20:   # loud = you talking: the louder mic is the mouth mic
-            self.side += 0.02 * (np.clip(la - lb, -20, 20) - self.side)
-        X, Pn, Pf = (A, pa, pb) if self.side >= 0 else (B, pb, pa)
+        self.ring.append(lvl); self.ring = self.ring[-375:]
+        floor = min(self.ring)
+        d = la - lb
+        if lvl > floor + 8 and abs(d) < 13:
+            self.side += 0.02 * (d - self.side)
+        if self.near_a and self.side < -3: self.near_a = False
+        elif not self.near_a and self.side > 3: self.near_a = True
+        X, Pn, Pf = (A, pa, pb) if self.near_a else (B, pb, pa)
+        fr = 10 * np.log10(Pn[self.low].sum() / Pf[self.low].sum())
         self.pn = 0.3 * self.pn + 0.7 * Pn; self.pf = 0.3 * self.pf + 0.7 * Pf
         ild = 10 * np.log10(self.pn / self.pf)
-        # far sounds are the low end of the ILD per bin: track it (falls fast, rises slowly)
-        self.base += np.where(ild < self.base, 0.05, 0.002) * (ild - self.base)
-        rel = ild - self.base
-        t = np.clip((rel - 3) / 3, 0, 1)
+        if fr <= 4:
+            self.base += 0.02 * (ild - self.base)
+        t = np.clip((ild - self.base - self.lo_db) / self.w_db, 0, 1)
+        vf = np.clip((fr - 3) / 4, 0, 1)
+        t[self.hi] = np.maximum(t[self.hi], 0.8 * vf)
         tg = self.floor_lin + (1 - self.floor_lin) * t
         self.g = np.where(tg > self.g, 0.5 * self.g + 0.5 * tg, 0.85 * self.g + 0.15 * tg)
-        self.gains.append(self.g.copy())
+        self.log.append((X.copy(), self.g.copy(), self.side if not self.near_a else 99))
         return np.fft.irfft(X * self.g) * self.win
 
-def run(a, b, sr, focus=0.6):
+def run(a, b, sr=48000, focus=0.8):
     nf = NearField(sr, focus); N, H = nf.N, nf.H
     out = np.zeros(len(a) + N)
     for s in range(0, len(a) - N, H):
         out[s:s + N] += nf.frame(a[s:s + N], b[s:s + N])
     return out[:len(a)], nf
-
-def apply_gains(x, gains, nf):
-    N, H = nf.N, nf.H; out = np.zeros(len(x) + N)
-    for i, s in enumerate(range(0, len(x) - N, H)):
-        out[s:s + N] += np.fft.irfft(np.fft.rfft(x[s:s + N] * nf.win) * gains[i]) * nf.win
-    return out[:len(x)]
