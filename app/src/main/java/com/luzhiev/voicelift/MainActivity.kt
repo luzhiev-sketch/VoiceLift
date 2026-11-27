@@ -52,7 +52,6 @@ class MainActivity : Activity() {
         Knob("cut", "Background cut (PC sound, room)", 0f, 100f, Dsp.DEFAULTS[6], " %"),
         Knob("breath", "Breath (keeps your breaths, not birds)", 0f, 12f, Dsp.DEFAULTS[7], " dB"),
         Knob("focus", "Close-voice focus (2 mics: cuts PC/birds while you talk)", 0f, 100f, Dsp.DEFAULTS[8], " %"),
-        Knob("radio", "Radio mode (broadcast chain: depth on small speakers, de-ess, density)", 0f, 100f, Dsp.DEFAULTS[9], " %"),
     )
     private val values = FloatArray(knobs.size)
 
