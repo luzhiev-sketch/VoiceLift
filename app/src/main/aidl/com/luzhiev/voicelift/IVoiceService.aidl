@@ -19,4 +19,7 @@ interface IVoiceService {
 
     // Read end of a pipe carrying 48 kHz mono float PCM recorded by the app.
     void attachPipe(in ParcelFileDescriptor pfd) = 6;
+
+    // Writes the last 15 s of raw mic input (2 ch) to Download/VoiceLift. Returns a message.
+    String saveRaw() = 7;
 }
