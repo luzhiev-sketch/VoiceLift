@@ -44,12 +44,13 @@ class MainActivity : Activity() {
 
     private val knobs = listOf(
         Knob("in", "Input gain", -12f, 12f, Dsp.DEFAULTS[0], " dB"),
-        Knob("depth", "Depth (restores your low pitch, ~72 Hz)", 0f, 24f, Dsp.DEFAULTS[1], " dB"),
+        Knob("depth", "Depth (your low pitch, ~72 Hz)", 0f, 40f, Dsp.DEFAULTS[1], " dB"),
         Knob("clarity", "Clarity / crisp", 0f, 10f, Dsp.DEFAULTS[2], " dB"),
-        Knob("air", "Air / breath", 0f, 10f, Dsp.DEFAULTS[3], " dB"),
-        Knob("lift", "Lift quiet sounds (kisses)", 0f, 100f, Dsp.DEFAULTS[4], " %"),
+        Knob("air", "Top air (7 kHz+)", 0f, 10f, Dsp.DEFAULTS[3], " dB"),
+        Knob("lift", "Lift quiet words", 0f, 100f, Dsp.DEFAULTS[4], " %"),
         Knob("out", "Output gain", -12f, 12f, Dsp.DEFAULTS[5], " dB"),
         Knob("cut", "Background cut (PC sound, room)", 0f, 100f, Dsp.DEFAULTS[6], " %"),
+        Knob("breath", "Breath (keeps your breaths, not birds)", 0f, 12f, Dsp.DEFAULTS[7], " dB"),
     )
     private val values = FloatArray(knobs.size)
 
@@ -617,6 +618,6 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        private const val PRESET_VERSION = 3
+        private const val PRESET_VERSION = 4
     }
 }

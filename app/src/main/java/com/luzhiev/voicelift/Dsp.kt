@@ -5,6 +5,7 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.ln
+import kotlin.math.log10
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sign
@@ -76,22 +77,23 @@ class Biquad {
 }
 
 /**
- * Voice chain, tuned on the owner's recordings (Samsung = target, Poco = source):
+ * Voice chain, tuned on the owner's recordings (Samsung = target).
  *
- *  - Poco -> Samsung match: the Poco loses 20-26 dB at 62-79 Hz, right on his
- *    fundamental (~73 Hz), and runs ~5 dB hot at 1.25 kHz, ~3 dB at 2.5 kHz and
- *    ~4 dB at 6.3 kHz. "Depth" restores the fundamental; the rest is fixed.
- *    After correction the Poco clip matches the Samsung within ~±4 dB from
- *    100 Hz to 8 kHz.
- *  - Lift: compressor + makeup, but the whole stage is scaled by how much the
- *    voice band (80 Hz-1 kHz) is active, so birds and PC sound between words
- *    are never boosted.
- *  - Background cut: soft expander keyed only from the voice band (bird chirps
- *    at 2-8 kHz can't open it), against an adaptive floor (quietest 100 ms
- *    block of the last 2 s).
+ *  - EQ: closed-loop match of the Poco call path (self-test with VoiceLift ON)
+ *    to the Samsung: predicted within ~±4 dB from 62 Hz to 12.7 kHz except a
+ *    few dB short right around 79 Hz. Depth = his ~72 Hz fundamental.
+ *  - Breath: 512-sample FFT blocks; a block whose 2-9 kHz band is noise-like
+ *    (spectral flatness > 0.12, birds/tones are < 0.08), 8 dB over its own
+ *    floor, while the voice band is quiet, counts as a breath. Breaths keep
+ *    the background cut open and get a lift so the phone's noise filter
+ *    doesn't erase them.
+ *  - Lift: compressor + makeup, scaled by voice-band activity so birds and
+ *    PC sound between words are never boosted.
+ *  - Background cut: soft expander keyed from the voice band, against an
+ *    adaptive floor (quietest 100 ms block of the last 2 s).
  *
  * Params: [0] input dB, [1] depth dB, [2] clarity dB, [3] air dB, [4] lift 0..100,
- *         [5] output dB, [6] background cut 0..100 (optional)
+ *         [5] output dB, [6] background cut 0..100, [7] breath dB (optional)
  *
  * Mirrored in tools/voicelift_sim.py for offline testing on recordings.
  */
@@ -100,11 +102,28 @@ class Dsp(private val sr: Double) {
     private val hp = Biquad()
     private val fundamental = Biquad()
     private val boom = Biquad()
+    private val warmth = Biquad()
     private val nasal = Biquad()
-    private val harsh = Biquad()
+    private val presence = Biquad()
     private val sizzle = Biquad()
     private val clarity = Biquad()
     private val air = Biquad()
+
+    // Breath detector: spectral flatness of 2-9 kHz on 512-sample blocks.
+    // Breath = flat noise, birds = tonal, so only breaths count.
+    private val fftN = 512
+    private val blk = DoubleArray(fftN)
+    private var blkPos = 0
+    private val re = DoubleArray(fftN)
+    private val im = DoubleArray(fftN)
+    private val window = DoubleArray(fftN) { 0.5 - 0.5 * cos(2.0 * PI * it / (fftN - 1)) }
+    private val binLo = (2000.0 * fftN / sr).toInt()
+    private val binHi = (9000.0 * fftN / sr).toInt()
+    private val airRing = DoubleArray(190) { Double.NaN } // ~2 s of blocks
+    private var airRingPos = 0
+    private var breathAmt = 0.0
+    private var breathTarget = 0.0
+    private var breathBoostDb = 8.0
 
     // Voice-band sidechain
     private val sideHp = Biquad()
@@ -158,14 +177,17 @@ class Dsp(private val sr: Double) {
     fun set(p: FloatArray) {
         if (p.size < 6) return
         inGain = dbToLin(p[0].toDouble())
+        // Closed-loop match from the Poco call-path test (VoiceLift ON) vs the Samsung.
         hp.highPass(35.0, 0.707, sr)
-        fundamental.peak(72.0, p[1].toDouble(), 1.8, sr)
-        boom.peak(125.0, -4.0, 1.4, sr)
-        nasal.peak(1250.0, -4.0, 1.4, sr)
-        harsh.highShelf(3000.0, -3.0, sr)
-        sizzle.peak(6300.0, -3.0, 1.4, sr)
+        fundamental.peak(70.0, p[1].toDouble(), 1.8, sr)
+        boom.peak(125.0, -9.0, 1.4, sr)
+        warmth.peak(500.0, 3.0, 1.4, sr)
+        nasal.peak(1150.0, -9.0, 1.4, sr)
+        presence.peak(2600.0, 7.0, 0.9, sr)   // breathy air the call path loses (2-3 kHz)
+        sizzle.peak(6500.0, -9.0, 1.4, sr)    // the call path adds hiss here
         clarity.peak(2800.0, p[2].toDouble(), 0.7, sr)
         air.highShelf(7000.0, p[3].toDouble(), sr)
+        breathBoostDb = if (p.size > 7) p[7].toDouble() else 6.0
 
         val lift = (p[4] / 100f).toDouble().coerceIn(0.0, 1.0)
         thrDb = -18.0 - 22.0 * lift
@@ -186,41 +208,53 @@ class Dsp(private val sr: Double) {
             x = hp.process(x)
             x = fundamental.process(x)
             x = boom.process(x)
+            x = warmth.process(x)
             x = nasal.process(x)
-            x = harsh.process(x)
+            x = presence.process(x)
             x = sizzle.process(x)
             x = clarity.process(x)
             x = air.process(x)
+            x *= TRIM
 
             val side = sideLp.process(sideHp.process(x))
 
+            blk[blkPos++] = x
+            if (blkPos == fftN) {
+                blkPos = 0
+                analyzeBreath()
+            }
+            breathAmt += (breathTarget - breathAmt) * (if (breathTarget > breathAmt) 0.02 else 0.0003)
+
             // Background cut, keyed from the voice band only.
+            // Voice-band envelope + adaptive floor (always tracked: lift and breath use it too).
+            val ga = abs(side)
+            if (ga > gateEnv) {
+                gateEnv = gateAtk * gateEnv + (1 - gateAtk) * ga
+                holdLeft = holdSamples
+            } else if (holdLeft > 0) {
+                holdLeft--
+            } else {
+                gateEnv = gateRel * gateEnv + (1 - gateRel) * ga
+            }
+            val gDb = LN_TO_DB * ln(gateEnv + 1e-9)
+            blockSum += gDb
+            blockCount++
+            if (blockCount >= blockLen) {
+                ring[ringPos] = blockSum / blockCount
+                ringPos = (ringPos + 1) % ring.size
+                blockSum = 0.0
+                blockCount = 0
+                var m = Double.MAX_VALUE
+                for (v in ring) if (!v.isNaN() && v < m) m = v
+                floorTarget = m.coerceIn(-90.0, -15.0)
+            }
+            floorDb = floorSmooth * floorDb + (1 - floorSmooth) * floorTarget
+
             var gateMul = 1.0
             if (gateOn) {
-                val ga = abs(side)
-                if (ga > gateEnv) {
-                    gateEnv = gateAtk * gateEnv + (1 - gateAtk) * ga
-                    holdLeft = holdSamples
-                } else if (holdLeft > 0) {
-                    holdLeft--
-                } else {
-                    gateEnv = gateRel * gateEnv + (1 - gateRel) * ga
-                }
-                val gDb = LN_TO_DB * ln(gateEnv + 1e-9)
-                blockSum += gDb
-                blockCount++
-                if (blockCount >= blockLen) {
-                    ring[ringPos] = blockSum / blockCount
-                    ringPos = (ringPos + 1) % ring.size
-                    blockSum = 0.0
-                    blockCount = 0
-                    var m = Double.MAX_VALUE
-                    for (v in ring) if (!v.isNaN() && v < m) m = v
-                    floorTarget = m.coerceIn(-90.0, -15.0)
-                }
-                floorDb = floorSmooth * floorDb + (1 - floorSmooth) * floorTarget
                 val thr = floorDb + gateMarginDb
-                val target = if (gDb >= thr) 0.0 else -min(gateRangeDb, (thr - gDb) * 1.5)
+                var target = if (gDb >= thr) 0.0 else -min(gateRangeDb, (thr - gDb) * 1.5)
+                target *= (1.0 - breathAmt) // breaths keep the gate open
                 val c = if (target > gateGainDb) openCoef else closeCoef
                 gateGainDb = c * gateGainDb + (1 - c) * target
                 gateMul = dbToLin(gateGainDb)
@@ -239,9 +273,79 @@ class Dsp(private val sr: Double) {
             var liftDb = makeupDb
             if (envDb > thrDb) liftDb -= (envDb - thrDb) * slope
             liftDb *= voiceAmt
+            // Breath lift: raise breaths between words so the call filter doesn't erase them.
+            liftDb += breathBoostDb * breathAmt * (1.0 - voiceAmt)
 
             x *= dbToLin(liftDb) * outGain * gateMul
             buf[i] = softClip(x).toFloat()
+        }
+    }
+
+    /** Flatness of 2-9 kHz (noise-like = breath) and level vs its own 2 s floor. */
+    private fun analyzeBreath() {
+        for (i in 0 until fftN) {
+            re[i] = blk[i] * window[i]
+            im[i] = 0.0
+        }
+        fft(re, im)
+        var logSum = 0.0
+        var sum = 0.0
+        val cnt = binHi - binLo + 1
+        for (k in binLo..binHi) {
+            val pw = re[k] * re[k] + im[k] * im[k] + 1e-20
+            logSum += ln(pw)
+            sum += pw
+        }
+        val mean = sum / cnt
+        val flatness = exp(logSum / cnt) / mean
+        val airDb = 10.0 * log10(mean)
+        airRing[airRingPos] = airDb
+        airRingPos = (airRingPos + 1) % airRing.size
+        var floor = Double.MAX_VALUE
+        for (v in airRing) if (!v.isNaN() && v < floor) floor = v
+        val bodyQuiet = (LN_TO_DB * ln(voiceEnv + 1e-9)) < floorDb + 8.0
+        breathTarget = if (flatness > 0.12 && airDb > floor + 8.0 && bodyQuiet) 1.0 else 0.0
+    }
+
+    /** In-place radix-2 FFT. */
+    private fun fft(r: DoubleArray, i: DoubleArray) {
+        val n = r.size
+        var j = 0
+        for (k in 1 until n) {
+            var bit = n shr 1
+            while (j and bit != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j xor bit
+            if (k < j) {
+                var t = r[k]; r[k] = r[j]; r[j] = t
+                t = i[k]; i[k] = i[j]; i[j] = t
+            }
+        }
+        var len = 2
+        while (len <= n) {
+            val ang = -2.0 * PI / len
+            val wr = cos(ang)
+            val wi = sin(ang)
+            var st = 0
+            while (st < n) {
+                var cr = 1.0
+                var ci = 0.0
+                for (k in 0 until len / 2) {
+                    val ar = r[st + k + len / 2] * cr - i[st + k + len / 2] * ci
+                    val ai = r[st + k + len / 2] * ci + i[st + k + len / 2] * cr
+                    r[st + k + len / 2] = r[st + k] - ar
+                    i[st + k + len / 2] = i[st + k] - ai
+                    r[st + k] += ar
+                    i[st + k] += ai
+                    val ncr = cr * wr - ci * wi
+                    ci = cr * wi + ci * wr
+                    cr = ncr
+                }
+                st += len
+            }
+            len = len shl 1
         }
     }
 
@@ -253,7 +357,9 @@ class Dsp(private val sr: Double) {
 
     companion object {
         /** in, depth, clarity, air, lift, out, cut: tuned from the owner's recordings. */
-        val DEFAULTS = floatArrayOf(0f, 14f, 0f, 0f, 45f, 0f, 50f)
+        /** in, depth, clarity, air, lift, out, cut, breath */
+        val DEFAULTS = floatArrayOf(0f, 28f, 0f, 0f, 30f, 0f, 50f, 6f)
+        private const val TRIM = 0.7079457843841379 // -3 dB headroom for the bass
         private const val LN_TO_DB = 8.685889638065035 // 20 / ln(10)
         fun dbToLin(db: Double): Double = exp(db * 0.11512925464970229) // ln(10)/20
     }
