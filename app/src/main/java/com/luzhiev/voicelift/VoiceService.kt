@@ -29,6 +29,7 @@ import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -88,6 +89,11 @@ class VoiceService : IVoiceService.Stub {
     @Volatile private var aecNote = ""
     @Volatile private var refDb = -120f
     @Volatile private var aecUsed = false
+
+    // Deep mic (UNPROCESSED): on this phone it's ~11 dB quieter and has the mics the other way round
+    @Volatile private var capSrc = MediaRecorder.AudioSource.MIC
+    private var swapCh = false
+    private var inGain = 1f
 
     // Depth test: the engine's own mic pauses while it runs
     @Volatile private var testing = false
@@ -456,8 +462,9 @@ class VoiceService : IVoiceService.Stub {
             val presets = mutableListOf(
                 MediaRecorder.AudioSource.CAMCORDER,
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.UNPROCESSED,
             )
+            // with the deep mic VoiceLift itself records UNPROCESSED, so it can't feed it to others
+            if ((flags and Flags.DEEP_MIC) == 0) presets += MediaRecorder.AudioSource.UNPROCESSED
             for (pr in presets) {
                 val b = AudioAttributes.Builder()
                 AudioAttributes.Builder::class.java
@@ -582,6 +589,10 @@ class VoiceService : IVoiceService.Stub {
     private fun openRecord(ctx: Context, am: AudioManager) {
         val unprocessedOk = am.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
         val src = Flags.captureSource(flags, unprocessedOk)
+        capSrc = src
+        val deep = src == MediaRecorder.AudioSource.UNPROCESSED
+        inGain = if (deep) 10f.pow(11f / 20f) else 1f
+        swapCh = false
         // Both mics if the phone allows it: lets VoiceLift tell your close voice from far sound.
         var r = buildRecord(ctx, src, AudioFormat.CHANNEL_IN_STEREO)
         stereo = r != null && r.channelCount == 2
@@ -590,7 +601,8 @@ class VoiceService : IVoiceService.Stub {
             r!!.startRecording()
             if (r.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 record = r
-                log("mic ok, 2 mics, source=${Flags.sourceName(src)}")
+                swapCh = deep   // unprocessed: mouth mic comes in on ch0, put it back on ch1
+                log("mic ok, 2 mics, source=${Flags.sourceName(src)}" + if (deep) " (deep mic: +11 dB, mics swapped back, depth boost 9 dB less)" else "")
                 return
             }
             log("stereo mic did not start, trying 1 mic")
@@ -621,7 +633,13 @@ class VoiceService : IVoiceService.Stub {
     }
 
     private fun goldP(p: FloatArray, i: Int): Double = (if (p.size > i) p[i] else Dsp.DEFAULTS[i]).toDouble()
-    private fun setGold(g: Gold, p: FloatArray) = g.set(goldP(p, 9), goldP(p, 10), goldP(p, 11) / 100.0)
+    // The depth slider made up for the normal mic cutting your low notes; the deep mic keeps them,
+    // so 9 dB less boost (slider 9 = natural, anything above adds extra).
+    private fun setGold(g: Gold, p: FloatArray) = g.set(
+        goldP(p, 9),
+        if (capSrc == MediaRecorder.AudioSource.UNPROCESSED) (goldP(p, 10) - 9.0).coerceAtLeast(0.0) else goldP(p, 10),
+        goldP(p, 11) / 100.0,
+    )
 
     private fun focusOf(p: FloatArray): Double =
         if (p.size > 8) (p[8] / 100f).toDouble() else (Dsp.DEFAULTS[8] / 100f).toDouble()
@@ -681,7 +699,7 @@ class VoiceService : IVoiceService.Stub {
         if ((f and Flags.ALSO_MIC) != 0) {
             s += MediaRecorder.AudioSource.CAMCORDER
             s += MediaRecorder.AudioSource.VOICE_RECOGNITION
-            s += MediaRecorder.AudioSource.UNPROCESSED
+            if ((f and Flags.DEEP_MIC) == 0) s += MediaRecorder.AudioSource.UNPROCESSED
         }
         return s
     }
@@ -1197,6 +1215,14 @@ class VoiceService : IVoiceService.Stub {
                         continue
                     }
                     got = r / 2
+                    if (swapCh || inGain != 1f) {
+                        for (i in 0 until got) {
+                            val a0 = sbuf[2 * i]
+                            val b0 = sbuf[2 * i + 1]
+                            sbuf[2 * i] = (if (swapCh) b0 else a0) * inGain
+                            sbuf[2 * i + 1] = (if (swapCh) a0 else b0) * inGain
+                        }
+                    }
                     val ae = aec
                     if (ae != null) readHer(refBlk, got)
                     for (i in 0 until got) keepRaw(sbuf[2 * i], sbuf[2 * i + 1], if (ae != null) refBlk[i] else 0f)
@@ -1251,6 +1277,7 @@ class VoiceService : IVoiceService.Stub {
                         SystemClock.sleep(10)
                         continue
                     }
+                    if (inGain != 1f) for (i in 0 until got) buf[i] *= inGain
                     for (i in 0 until got) keepRaw(buf[i], buf[i])
                 }
 

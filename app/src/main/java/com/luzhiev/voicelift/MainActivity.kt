@@ -71,6 +71,7 @@ class MainActivity : Activity() {
     private lateinit var sleepBox: CheckBox
     private lateinit var echoBox: CheckBox
     private lateinit var aecBox: CheckBox
+    private lateinit var deepBox: CheckBox
     private lateinit var goldBox: CheckBox
     private lateinit var notesBox: CheckBox
     private lateinit var bootBox: CheckBox
@@ -233,6 +234,7 @@ class MainActivity : Activity() {
         if (sleepBox.isChecked) f = f or Flags.AUTOSLEEP
         if (echoBox.isChecked) f = f or Flags.ECHO_CUT
         if (aecBox.isChecked) f = f or Flags.HER_AEC
+        if (deepBox.isChecked) f = f or Flags.DEEP_MIC
         if (bootBox.isChecked) f = f or Flags.BOOT_START
         return f
     }
@@ -531,6 +533,11 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("gold", true)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("gold", c).apply() }
         }
+        deepBox = CheckBox(this).apply {
+            text = "Deep mic (unprocessed): keeps your lowest notes and more crispness. Tap Start after changing."
+            isChecked = prefs.getBoolean("deepMic", false)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("deepMic", c).apply() }
+        }
         alsoMicBox = CheckBox(this).apply {
             text = "Everywhere: also camera/video apps (TikTok etc.) and voice typing"
             isChecked = prefs.getBoolean("alsoMic", false)
@@ -551,6 +558,7 @@ class MainActivity : Activity() {
             }
         }
         root.addView(goldBox)
+        root.addView(deepBox)
         root.addView(alsoMicBox)
         root.addView(notesBox)
         root.addView(bootBox)
