@@ -34,6 +34,9 @@ object Flags {
     /** Battery: mic and processing sleep while no app is recording with a preset VoiceLift feeds. */
     const val AUTOSLEEP = 1024
 
+    /** Start on boot: the engine remembers it was on and starts itself the next time it's created. */
+    const val BOOT_START = 2048
+
     /**
      * Mic preset VoiceLift itself records with. Always MIC (build 10's sound, both mics work):
      * build 18 switched to VOICE_PERFORMANCE when "Everywhere" was on, and on the Poco F6 that

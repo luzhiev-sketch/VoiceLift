@@ -22,4 +22,7 @@ interface IVoiceService {
 
     // Writes the last 15 s of raw mic input (2 ch) to Download/VoiceLift. Returns a message.
     String saveRaw() = 7;
+
+    // Start on boot on/off while running (off deletes the saved settings).
+    void setAutoStart(boolean on) = 8;
 }

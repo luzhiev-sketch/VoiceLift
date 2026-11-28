@@ -71,6 +71,7 @@ class MainActivity : Activity() {
     private lateinit var sleepBox: CheckBox
     private lateinit var goldBox: CheckBox
     private lateinit var notesBox: CheckBox
+    private lateinit var bootBox: CheckBox
     private lateinit var testInfo: TextView
     @Volatile private var testBusy = false
     private var testClip: ShortArray? = null
@@ -79,14 +80,6 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("voicelift", MODE_PRIVATE) }
     private var bindRequested = false
     private var bindAt = 0L
-
-    private val userServiceArgs by lazy {
-        Shizuku.UserServiceArgs(ComponentName(packageName, VoiceService::class.java.name))
-            .daemon(true)
-            .processNameSuffix("voice")
-            .debuggable(BuildConfig.DEBUG)
-            .version(BuildConfig.VERSION_CODE)
-    }
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -199,7 +192,7 @@ class MainActivity : Activity() {
         bindRequested = true
         bindAt = android.os.SystemClock.uptimeMillis()
         try {
-            Shizuku.bindUserService(userServiceArgs, connection)
+            Shizuku.bindUserService(AutoStart.args(this), connection)
         } catch (t: Throwable) {
             bindRequested = false
             statusText.text = "Could not start engine: $t"
@@ -236,6 +229,7 @@ class MainActivity : Activity() {
         if (goldBox.isChecked) f = f or Flags.GOLD
         if (notesBox.isChecked) f = f or Flags.VOICENOTES
         if (sleepBox.isChecked) f = f or Flags.AUTOSLEEP
+        if (bootBox.isChecked) f = f or Flags.BOOT_START
         return f
     }
 
@@ -293,6 +287,23 @@ class MainActivity : Activity() {
             startForegroundService(Intent(this, CaptureService::class.java))
         }
         return r
+    }
+
+    /** HyperOS/MIUI keeps its own Autostart list; other phones: the app's settings page. */
+    private fun openAutostart() {
+        val tries = listOf(
+            Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+            Intent("miui.intent.action.APP_PERM_EDITOR").setPackage("com.miui.securitycenter").putExtra("extra_pkgname", packageName),
+            Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:$packageName")),
+        )
+        for (i in tries) {
+            try {
+                startActivity(i)
+                return
+            } catch (_: Throwable) {
+            }
+        }
+        statusText.text = "Couldn't open it: Settings > Apps > VoiceLift > Autostart."
     }
 
     private fun hasMicPermission(): Boolean =
@@ -526,9 +537,23 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("voiceNotes", false)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("voiceNotes", c).apply() }
         }
+        bootBox = CheckBox(this).apply {
+            text = "Start by itself after the phone restarts (if it was on). Needs Autostart allowed for VoiceLift:"
+            isChecked = prefs.getBoolean(AutoStart.PREF, true)
+            setOnCheckedChangeListener { _, c ->
+                prefs.edit().putBoolean(AutoStart.PREF, c).apply()
+                val s = service
+                if (s != null) Thread { runCatching { s.setAutoStart(c) } }.start()
+            }
+        }
         root.addView(goldBox)
         root.addView(alsoMicBox)
         root.addView(notesBox)
+        root.addView(bootBox)
+        root.addView(Button(this).apply {
+            text = "Open Autostart settings"
+            setOnClickListener { openAutostart() }
+        })
         root.addView(TextView(this).apply {
             text = "Switch changes apply on the next Start."
             textSize = 12f

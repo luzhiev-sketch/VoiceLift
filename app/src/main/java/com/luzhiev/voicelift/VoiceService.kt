@@ -49,6 +49,7 @@ class VoiceService : IVoiceService.Stub {
 
     constructor(context: Context) : super() {
         baseCtx = context
+        Thread({ autoStartIfWanted() }, "VoiceLift-auto").start()
     }
 
     private val logLines = ArrayDeque<String>()
@@ -92,6 +93,8 @@ class VoiceService : IVoiceService.Stub {
     private var lastMonitorErr = ""
     private var recCb: AudioManager.AudioRecordingCallback? = null
     private var cbThread: HandlerThread? = null
+    private val startLock = Object()
+    @Volatile private var autoErr = false
     @Volatile private var stereo = false
     @Volatile private var near: NearField? = null
 
@@ -128,7 +131,9 @@ class VoiceService : IVoiceService.Stub {
         destroy()
     }
 
-    override fun start(p: FloatArray?, f: Int): String {
+    override fun start(p: FloatArray?, f: Int): String = synchronized(startLock) { startLocked(p, f) }
+
+    private fun startLocked(p: FloatArray?, f: Int): String {
         feedbackFail = false
         checkFeedback = false
         stopInternal()
@@ -227,12 +232,73 @@ class VoiceService : IVoiceService.Stub {
             }
         }
         log("RUNNING. Call apps now hear VoiceLift.")
+        saveAuto(params, flags)
         return status()
     }
 
+    // ── Start on boot ───────────────────────────────────────────────────────
+    // While VoiceLift is on, its settings sit in a small file only the engine (shell) uses. Stop
+    // deletes it. When the engine is created again (phone restarted, Shizuku restarted, app
+    // updated) and the file is there, it starts itself with those settings.
+
+    private fun persistable(f: Int) = (f and Flags.BOOT_START) != 0 &&
+        (f and (Flags.TONE or Flags.APP_CAPTURE or Flags.VOICENOTES)) == 0
+
+    private fun saveAuto(p: FloatArray, f: Int) {
+        try {
+            val file = java.io.File(AUTO_FILE)
+            if (!persistable(f)) {
+                file.delete()
+                return
+            }
+            val tmp = java.io.File("$AUTO_FILE.tmp")
+            tmp.writeText("$f\n" + p.joinToString(",") + "\n")
+            if (!tmp.renameTo(file)) throw java.io.IOException("rename failed")
+            autoErr = false
+        } catch (t: Throwable) {
+            if (!autoErr) log("start on boot: can't save settings (${t.msg()})")
+            autoErr = true
+        }
+    }
+
+    private fun deleteAuto() {
+        runCatching { java.io.File(AUTO_FILE).delete() }
+    }
+
+    private fun autoStartIfWanted() {
+        SystemClock.sleep(300)
+        val file = java.io.File(AUTO_FILE)
+        if (!file.exists()) return
+        val lines = try {
+            file.readLines()
+        } catch (t: Throwable) {
+            log("start on boot: can't read settings (${t.msg()})")
+            return
+        }
+        val f = lines.getOrNull(0)?.trim()?.toIntOrNull() ?: return
+        val p = lines.getOrNull(1)?.split(',')?.mapNotNull { it.trim().toFloatOrNull() }?.toFloatArray() ?: return
+        if (!persistable(f) || p.size < 6) return
+        synchronized(startLock) {
+            if (running) return
+            log("starting by itself (VoiceLift was on before)")
+            startLocked(p, f)
+        }
+    }
+
+    override fun setAutoStart(on: Boolean) {
+        synchronized(startLock) {
+            flags = if (on) flags or Flags.BOOT_START else flags and Flags.BOOT_START.inv()
+            if (on && running) saveAuto(params, flags) else if (!on) deleteAuto()
+            log(if (on) "start on boot: on" else "start on boot: off")
+        }
+    }
+
     override fun stop() {
-        stopInternal()
-        closePipe()
+        synchronized(startLock) {
+            deleteAuto()
+            stopInternal()
+            closePipe()
+        }
         log("stopped, normal mic restored")
     }
 
@@ -283,6 +349,7 @@ class VoiceService : IVoiceService.Stub {
         if (p != null && p.size >= 6) {
             params = p.copyOf()
             paramsVersion++
+            if (running && persistable(flags)) saveAuto(params, flags)
         }
     }
 
@@ -929,6 +996,7 @@ class VoiceService : IVoiceService.Stub {
     companion object {
         private const val SR = 48000
         private const val SLEEP_AFTER_MS = 3000L
+        private const val AUTO_FILE = "/data/local/tmp/voicelift_autostart"
         private const val RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET = 2 // 0x1 shl 1
         private const val RULE_MATCH_UID = 4 // 0x1 shl 2
         private const val ROUTE_FLAG_LOOP_BACK = 2 // 0x1 shl 1
