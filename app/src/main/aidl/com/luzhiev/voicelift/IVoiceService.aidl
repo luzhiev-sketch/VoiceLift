@@ -25,4 +25,8 @@ interface IVoiceService {
 
     // Start on boot on/off while running (off deletes the saved settings).
     void setAutoStart(boolean on) = 8;
+
+    // Depth test: records ~5 s from each mic mode and reports how much of the lowest notes (60-90 Hz)
+    // each one keeps. Also saves the recordings to Download/VoiceLift. Takes ~30 s.
+    String depthTest() = 9;
 }

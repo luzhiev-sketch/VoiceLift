@@ -88,6 +88,10 @@ class VoiceService : IVoiceService.Stub {
     @Volatile private var aecNote = ""
     @Volatile private var refDb = -120f
     @Volatile private var aecUsed = false
+
+    // Depth test: the engine's own mic pauses while it runs
+    @Volatile private var testing = false
+    @Volatile private var depthNote = ""
     @Volatile private var gold: Gold? = null
     @Volatile private var checkFeedback = false
     @Volatile private var feedbackFail = false
@@ -380,6 +384,7 @@ class VoiceService : IVoiceService.Stub {
 
     override fun status(): String {
         val sb = StringBuilder()
+        if (depthNote.isNotEmpty()) sb.append("DEPTH TEST: $depthNote\n")
         if (running) {
             sb.append("● RUNNING").append(if ((flags and Flags.TONE) != 0) "  (test tone)" else "").append('\n')
             if (asleep) {
@@ -831,6 +836,148 @@ class VoiceService : IVoiceService.Stub {
         }
     }
 
+    // ── Depth test ──────────────────────────────────────────────────────────
+
+    /**
+     * Your base note is ~76 Hz, and the Poco's normal mic mode cuts everything under ~90 Hz by
+     * ~26 dB. This records ~5 s from each mic mode and measures how much of 60-90 Hz each keeps
+     * compared with 150-300 Hz (Samsung recording: about 0 dB; Poco normal mic: about -28 dB).
+     */
+    @SuppressLint("MissingPermission")
+    override fun depthTest(): String {
+        val base = baseCtx ?: return "Engine has no context (Shizuku too old?)"
+        try {
+            HiddenApiBypass.addHiddenApiExemptions("")
+        } catch (_: Throwable) {
+        }
+        val ctx = try {
+            base.createPackageContext("com.android.shell", 0)
+        } catch (_: Throwable) {
+            base
+        }
+        try {
+            shellPrep()
+        } catch (_: Throwable) {
+        }
+        val sctx = ShellContext(ctx)
+        val modes = listOf(
+            MediaRecorder.AudioSource.MIC to "normal mic",
+            MediaRecorder.AudioSource.UNPROCESSED to "unprocessed",
+            MediaRecorder.AudioSource.VOICE_RECOGNITION to "voice typing",
+            MediaRecorder.AudioSource.CAMCORDER to "camera",
+            MediaRecorder.AudioSource.VOICE_PERFORMANCE to "performance",
+        )
+        val dir = java.io.File("/sdcard/Download/VoiceLift")
+        dir.mkdirs()
+        val stamp = SimpleDateFormat("MMdd_HHmmss", Locale.US).format(Date())
+        val sb = StringBuilder("Depth test (your lowest notes, 60-90 Hz):\n")
+        testing = true
+        synchronized(sleepLock) { sleepLock.notifyAll() }
+        SystemClock.sleep(400)
+        try {
+            for ((src, name) in modes) {
+                depthNote = "recording '$name', keep talking"
+                var ch = 2
+                var r = buildRecord(sctx, src, AudioFormat.CHANNEL_IN_STEREO)
+                if (r == null || r.channelCount != 2) {
+                    r?.release()
+                    r = buildRecord(sctx, src, AudioFormat.CHANNEL_IN_MONO)
+                    ch = 1
+                }
+                if (r == null) {
+                    sb.append("• $name: can't open on this phone\n")
+                    continue
+                }
+                val data = FloatArray(SR * 5 * ch)
+                var got = 0
+                try {
+                    r.startRecording()
+                    if (r.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        val t0 = SystemClock.uptimeMillis()
+                        while (got < data.size && SystemClock.uptimeMillis() - t0 < 8000) {
+                            val n = r.read(data, got, minOf(4800 * ch, data.size - got), AudioRecord.READ_BLOCKING)
+                            if (n <= 0) break
+                            got += n
+                        }
+                    }
+                    r.stop()
+                } catch (_: Throwable) {
+                }
+                r.release()
+                if (got < SR * ch) {
+                    sb.append("• $name: no sound came in\n")
+                    continue
+                }
+                val frames = got / ch
+                val mouth = FloatArray(frames) { i -> if (ch == 2) data[2 * i + 1] else data[i] }
+                val (low, lvl) = lowEnd(mouth)
+                val verdict = when {
+                    lvl < -60 -> "too quiet to judge"
+                    low > -10 -> "your low notes are THERE"
+                    low > -20 -> "partly there"
+                    else -> "cut off"
+                }
+                sb.append(String.format(Locale.US, "• %s: %s (%.0f dB, level %.0f dB, %d mic%s)\n",
+                    name, verdict, low, lvl, ch, if (ch == 2) "s" else ""))
+                saveWav(java.io.File(dir, "depth_${stamp}_${name.replace(' ', '_')}.wav"), data, got, ch)
+            }
+            sb.append("Saved in Download/VoiceLift (depth_$stamp...)")
+        } finally {
+            depthNote = ""
+            testing = false
+            synchronized(sleepLock) { sleepLock.notifyAll() }
+        }
+        log(sb.toString().replace("\n", " | "))
+        return sb.toString()
+    }
+
+    /** dB of 60-90 Hz vs 150-300 Hz over the louder half of the 10 ms frames; and level. */
+    private fun lowEnd(x: FloatArray): Pair<Double, Double> {
+        val s = SR.toDouble()
+        val a = listOf(
+            Biquad().apply { highPass(55.0, 0.707, s) }, Biquad().apply { highPass(55.0, 0.707, s) },
+            Biquad().apply { lowPass(90.0, 0.707, s) }, Biquad().apply { lowPass(90.0, 0.707, s) },
+        )
+        val b = listOf(Biquad().apply { highPass(150.0, 0.707, s) }, Biquad().apply { lowPass(300.0, 0.707, s) })
+        val n = x.size / 480
+        val ea = DoubleArray(n)
+        val eb = DoubleArray(n)
+        var tot = 0.0
+        for (f in 0 until n) {
+            for (i in f * 480 until (f + 1) * 480) {
+                var va = x[i].toDouble()
+                for (q in a) va = q.process(va)
+                var vb = x[i].toDouble()
+                for (q in b) vb = q.process(vb)
+                ea[f] += va * va
+                eb[f] += vb * vb
+                tot += x[i].toDouble() * x[i]
+            }
+        }
+        val order = (0 until n).sortedByDescending { eb[it] }.take(maxOf(1, n / 2))
+        var sa = 0.0
+        var sbb = 0.0
+        for (f in order) {
+            sa += ea[f]
+            sbb += eb[f]
+        }
+        return Pair(10 * log10((sa + 1e-20) / (sbb + 1e-20)), 10 * log10(tot / x.size + 1e-20))
+    }
+
+    private fun saveWav(f: java.io.File, data: FloatArray, n: Int, ch: Int) {
+        try {
+            val bb = ByteBuffer.allocate(44 + n * 2).order(ByteOrder.LITTLE_ENDIAN)
+            bb.put("RIFF".toByteArray()).putInt(36 + n * 2).put("WAVE".toByteArray())
+            bb.put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(ch.toShort()).putInt(SR).putInt(SR * 2 * ch)
+                .putShort((2 * ch).toShort()).putShort(16)
+            bb.put("data".toByteArray()).putInt(n * 2)
+            for (i in 0 until n) bb.putShort((data[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort())
+            f.writeBytes(bb.array())
+        } catch (t: Throwable) {
+            log("depth test save: ${t.msg()}")
+        }
+    }
+
     // ── Her voice (for the echo canceller) ─────────────────────────────────
 
     /**
@@ -989,13 +1136,13 @@ class VoiceService : IVoiceService.Stub {
 
         while (running) {
             try {
-                if (sleepable && !wantAwake) {
+                if ((sleepable && !wantAwake) || testing) {
                     if (hwOn) {
                         pauseHw()
                         hwOn = false
                     }
                     synchronized(sleepLock) {
-                        while (running && !wantAwake) sleepLock.wait(1000)
+                        while (running && ((sleepable && !wantAwake) || testing)) sleepLock.wait(1000)
                     }
                     continue
                 }

@@ -673,6 +673,21 @@ class MainActivity : Activity() {
         for (i in goldFirst) addSlider(adv, i)
 
         adv.addView(Button(this).apply {
+            text = "Depth test: tap, then talk non-stop ~30 s"
+            setOnClickListener {
+                val s = service
+                if (s == null) {
+                    testInfo.text = "Engine not connected yet"
+                } else {
+                    testInfo.text = "Depth test running: talk non-stop in your normal voice for ~30 s…"
+                    Thread {
+                        val r = try { s.depthTest() } catch (t: Throwable) { "Depth test failed: ${t.message}" }
+                        runOnUiThread { testInfo.text = r }
+                    }.start()
+                }
+            }
+        })
+        adv.addView(Button(this).apply {
             text = "Save raw mics (last 15 s, for tuning)"
             setOnClickListener {
                 val msg = try { service?.saveRaw() ?: "Start VoiceLift first" } catch (t: Throwable) { "Save failed: ${t.message}" }
