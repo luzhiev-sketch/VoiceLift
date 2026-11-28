@@ -70,6 +70,7 @@ class MainActivity : Activity() {
     private lateinit var gapBox: CheckBox
     private lateinit var sleepBox: CheckBox
     private lateinit var echoBox: CheckBox
+    private lateinit var aecBox: CheckBox
     private lateinit var goldBox: CheckBox
     private lateinit var notesBox: CheckBox
     private lateinit var bootBox: CheckBox
@@ -231,6 +232,7 @@ class MainActivity : Activity() {
         if (notesBox.isChecked) f = f or Flags.VOICENOTES
         if (sleepBox.isChecked) f = f or Flags.AUTOSLEEP
         if (echoBox.isChecked) f = f or Flags.ECHO_CUT
+        if (aecBox.isChecked) f = f or Flags.HER_AEC
         if (bootBox.isChecked) f = f or Flags.BOOT_START
         return f
     }
@@ -636,6 +638,11 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("echoCut", true)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("echoCut", c).apply() }
         }
+        aecBox = CheckBox(this).apply {
+            text = "Echo canceller: uses her voice from the call to remove her echo, also while you both talk"
+            isChecked = prefs.getBoolean("aec", true)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("aec", c).apply() }
+        }
         sleepBox = CheckBox(this).apply {
             text = "Auto-sleep when no app uses the mic (saves battery)"
             isChecked = prefs.getBoolean("autoSleep", true)
@@ -656,7 +663,7 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("bottom", true)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bottom", c).apply() }
         }
-        for (v in listOf(bypassBox, sleepBox, rawBox2, gapBox, echoBox, toneBox, rawBox, bottomBox)) adv.addView(v)
+        for (v in listOf(bypassBox, sleepBox, rawBox2, gapBox, echoBox, aecBox, toneBox, rawBox, bottomBox)) adv.addView(v)
         adv.addView(TextView(this).apply {
             text = "Gold sliders apply live. The other sliders only matter with the PURE path unticked."
             textSize = 12f

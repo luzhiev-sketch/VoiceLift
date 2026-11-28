@@ -74,6 +74,20 @@ class VoiceService : IVoiceService.Stub {
     @Volatile private var errors = 0L
     @Volatile private var bypass: FilterBypass? = null
     @Volatile private var gap: GapCut? = null
+
+    // Echo canceller: her voice as the call plays it (a copy), lined up with the mic blocks.
+    @Volatile private var aec: Aec? = null
+    private var refPolicy: Any? = null
+    private var refRecord: AudioRecord? = null
+    private val refFifo = FloatArray(SR)
+    private var refRd = 0
+    private var refWr = 0
+    private var refFill = 0
+    private var refDebt = 0
+    private val refShorts = ShortArray(SR / 5 * 2)
+    @Volatile private var aecNote = ""
+    @Volatile private var refDb = -120f
+    @Volatile private var aecUsed = false
     @Volatile private var gold: Gold? = null
     @Volatile private var checkFeedback = false
     @Volatile private var feedbackFail = false
@@ -99,7 +113,7 @@ class VoiceService : IVoiceService.Stub {
     @Volatile private var near: NearField? = null
 
     // Last 15 s of the raw mic input (interleaved stereo PCM16) for "Save raw mics".
-    private val rawRing = ShortArray(SR * 15 * 2)
+    private val rawRing = ShortArray(SR * 15 * 3)   // top mic, mouth mic, her copy
     @Volatile private var rawPos = 0
     @Volatile private var rawFilled = false
 
@@ -204,6 +218,12 @@ class VoiceService : IVoiceService.Stub {
             }
         }
 
+        aecNote = ""
+        aecUsed = false
+        if ((f and Flags.HER_AEC) != 0 && (f and Flags.PASSTHROUGH) != 0 && stereo && record != null) {
+            openHerVoice(ctx, am)
+        }
+
         sleepable = (f and Flags.AUTOSLEEP) != 0 &&
             (f and (Flags.TONE or Flags.APP_CAPTURE or Flags.VOICENOTES)) == 0
         wantAwake = true
@@ -253,7 +273,7 @@ class VoiceService : IVoiceService.Stub {
                 return
             }
             val tmp = java.io.File("$AUTO_FILE.tmp")
-            tmp.writeText("$f\n" + p.joinToString(",") + "\nv31\n")
+            tmp.writeText("$f\n" + p.joinToString(",") + "\nv32\n")
             if (!tmp.renameTo(file)) throw java.io.IOException("rename failed")
             autoErr = false
         } catch (t: Throwable) {
@@ -279,6 +299,8 @@ class VoiceService : IVoiceService.Stub {
         var f = lines.getOrNull(0)?.trim()?.toIntOrNull() ?: return
         // Saved by build 30 (no version line): turn on what's new since, like a fresh Start would.
         if (lines.size < 3) f = f or Flags.ECHO_CUT
+        val ver = lines.getOrNull(2)?.trim()?.removePrefix("v")?.toIntOrNull() ?: 30
+        if (ver < 32) f = f or Flags.HER_AEC
         val p = lines.getOrNull(1)?.split(',')?.mapNotNull { it.trim().toFloatOrNull() }?.toFloatArray() ?: return
         if (!persistable(f) || p.size < 6) return
         synchronized(startLock) {
@@ -372,6 +394,17 @@ class VoiceService : IVoiceService.Stub {
             }
             sb.append("blocks $blocks   silent $silentBlocks   errors $errors\n")
             bypass?.let { sb.append(it.summary).append('\n') }
+            if ((flags and Flags.HER_AEC) != 0 && (flags and Flags.PASSTHROUGH) != 0) {
+                val ae = aec
+                sb.append(
+                    when {
+                        ae == null -> "echo canceller: off (${aecNote.ifEmpty { "needs both mics" }})\n"
+                        ae.delayMs() < 0 -> String.format(Locale.US, "echo canceller: ready, waiting for her to talk (her voice %.0f dB)\n", refDb)
+                        !ae.active() -> String.format(Locale.US, "echo canceller: her voice ok (%.0f dB), no echo found to remove\n", refDb)
+                        else -> String.format(Locale.US, "echo canceller: removing her echo, about %.0f dB (delay %d ms)\n", ae.erleDb(), ae.delayMs())
+                    },
+                )
+            }
             gap?.let {
                 sb.append(if (it.cutting) "background cut: cutting (you're quiet)\n" else "background cut: open (you're talking)\n")
                 if ((flags and Flags.ECHO_CUT) != 0) {
@@ -588,11 +621,12 @@ class VoiceService : IVoiceService.Stub {
     private fun focusOf(p: FloatArray): Double =
         if (p.size > 8) (p[8] / 100f).toDouble() else (Dsp.DEFAULTS[8] / 100f).toDouble()
 
-    private fun keepRaw(a: Float, b: Float) {
+    private fun keepRaw(a: Float, b: Float, c: Float = 0f) {
         val pos = rawPos
         rawRing[pos] = (a.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
         rawRing[pos + 1] = (b.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-        val np = pos + 2
+        rawRing[pos + 2] = (c.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+        val np = pos + 3
         if (np >= rawRing.size) {
             rawPos = 0; rawFilled = true
         } else rawPos = np
@@ -602,22 +636,27 @@ class VoiceService : IVoiceService.Stub {
         return try {
             val end = rawPos
             val total = if (rawFilled) rawRing.size else end
-            if (total < SR * 2) return if (running && asleep) "VoiceLift is asleep (no app is using the mic). Start the self test or a call, talk ~15 s, then tap this" else if (running) "Talk a few more seconds, then tap again" else "VoiceLift is stopped: tap Start, talk ~15 s, then tap this while it is still running"
-            val pcm = ShortArray(total)
+            if (total < SR * 3 * 2) return if (running && asleep) "VoiceLift is asleep (no app is using the mic). Start the self test or a call, talk ~15 s, then tap this" else if (running) "Talk a few more seconds, then tap again" else "VoiceLift is stopped: tap Start, talk ~15 s, then tap this while it is still running"
+            val all = ShortArray(total)
             if (rawFilled) {
-                System.arraycopy(rawRing, end, pcm, 0, rawRing.size - end)
-                System.arraycopy(rawRing, 0, pcm, rawRing.size - end, end)
-            } else System.arraycopy(rawRing, 0, pcm, 0, end)
+                System.arraycopy(rawRing, end, all, 0, rawRing.size - end)
+                System.arraycopy(rawRing, 0, all, rawRing.size - end, end)
+            } else System.arraycopy(rawRing, 0, all, 0, end)
+            // 3 channels (top mic, mouth mic, her copy) when the echo canceller had her voice
+            val ch = if (aecUsed) 3 else 2
+            val frames = total / 3
+            val pcm = ShortArray(frames * ch)
+            for (i in 0 until frames) for (c in 0 until ch) pcm[i * ch + c] = all[i * 3 + c]
             val dir = java.io.File("/sdcard/Download/VoiceLift")
             dir.mkdirs()
             val name = "raw_" + SimpleDateFormat("MMdd_HHmmss", Locale.US).format(Date()) +
-                (if (stereo) "_2mic" else "_1mic") + ".wav"
+                (if (stereo) "_2mic" else "_1mic") + (if (aecUsed) "_her" else "") + ".wav"
             val f = java.io.File(dir, name)
             val bb = ByteBuffer.allocate(44 + pcm.size * 2).order(ByteOrder.LITTLE_ENDIAN)
             val dataLen = pcm.size * 2
             bb.put("RIFF".toByteArray()).putInt(36 + dataLen).put("WAVE".toByteArray())
-            bb.put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(2).putInt(SR).putInt(SR * 4)
-                .putShort(4).putShort(16)
+            bb.put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(ch.toShort()).putInt(SR).putInt(SR * 2 * ch)
+                .putShort((2 * ch).toShort()).putShort(16)
             bb.put("data".toByteArray()).putInt(dataLen)
             for (v in pcm) bb.putShort(v)
             f.writeBytes(bb.array())
@@ -742,6 +781,10 @@ class VoiceService : IVoiceService.Stub {
         } catch (t: Throwable) {
             log("track pause: ${t.msg()}")
         }
+        try {
+            refRecord?.stop()
+        } catch (_: Throwable) {
+        }
         asleep = true
         inDb = -120f
         outDb = -120f
@@ -763,6 +806,18 @@ class VoiceService : IVoiceService.Stub {
             val ok = r.recordingState == AudioRecord.RECORDSTATE_RECORDING
             if (ok) {
                 gap?.clearDelay()
+                refRecord?.let { rr ->
+                    // both streams restart, so their timing changes: the canceller starts fresh
+                    try {
+                        rr.startRecording()
+                    } catch (_: Throwable) {
+                    }
+                    refRd = 0
+                    refWr = 0
+                    refFill = 0
+                    refDebt = 0
+                    aec = Aec()
+                }
                 asleep = false
             } else {
                 errors++
@@ -774,6 +829,132 @@ class VoiceService : IVoiceService.Stub {
             if (errors % 20 == 1L) log("mic restart: ${t.msg()}")
             false
         }
+    }
+
+    // ── Her voice (for the echo canceller) ─────────────────────────────────
+
+    /**
+     * A second, separate audio policy that gets a copy of what call apps play (usage
+     * VOICE_COMMUNICATION) while it still plays normally (loop back + render). Needs
+     * CAPTURE_VOICE_COMMUNICATION_OUTPUT, which the shell has. If anything fails, VoiceLift just
+     * runs without the echo canceller.
+     */
+    private fun openHerVoice(ctx: Context, am: AudioManager) {
+        try {
+            val attr = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).build()
+            val ruleCls = Class.forName("android.media.audiopolicy.AudioMixingRule")
+            val ruleBCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+            val ruleB = ruleBCls.getConstructor().newInstance()
+            ruleBCls.getMethod("addMixRule", Int::class.javaPrimitiveType, Any::class.java)
+                .invoke(ruleB, RULE_MATCH_ATTRIBUTE_USAGE, attr)
+            val rule = ruleBCls.getMethod("build").invoke(ruleB)
+            val mixCls = Class.forName("android.media.audiopolicy.AudioMix")
+            val mixBCls = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+            val mixB = mixBCls.getConstructor(ruleCls).newInstance(rule)
+            mixBCls.getMethod("setFormat", AudioFormat::class.java).invoke(mixB, mixFormat())
+            mixBCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mixB, ROUTE_FLAG_LOOP_BACK_RENDER)
+            val m = mixBCls.getMethod("build").invoke(mixB)
+            val polCls = Class.forName("android.media.audiopolicy.AudioPolicy")
+            val polBCls = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+            val polB = polBCls.getConstructor(Context::class.java).newInstance(ctx)
+            polBCls.getMethod("addMix", mixCls).invoke(polB, m)
+            val pol = polBCls.getMethod("build").invoke(polB)
+            val res = AudioManager::class.java.getMethod("registerAudioPolicy", polCls).invoke(am, pol) as Int
+            if (res != 0) {
+                aecNote = "Android didn't allow her voice copy ($res)"
+                log("echo canceller: $aecNote")
+                return
+            }
+            refPolicy = pol
+            val rec = pol.javaClass.getMethod("createAudioRecordSink", mixCls).invoke(pol, m) as AudioRecord
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec.release()
+                throw IllegalStateException("her voice recorder didn't open")
+            }
+            rec.startRecording()
+            refRecord = rec
+            refRd = 0
+            refWr = 0
+            refFill = 0
+            refDebt = 0
+            aec = Aec()
+            aecUsed = true
+            log("echo canceller: on (gets her voice from the call, ${rec.channelCount} ch)")
+        } catch (t: Throwable) {
+            aecNote = "can't get her voice: ${t.msg()}"
+            log("echo canceller: $aecNote")
+            closeHerVoice()
+        }
+    }
+
+    /** Her copy for this mic block: everything that arrived goes in, exactly [n] samples come out. */
+    private fun readHer(dst: FloatArray, n: Int) {
+        val rr = refRecord
+        if (rr != null) {
+            val got = try {
+                rr.read(refShorts, 0, refShorts.size, AudioRecord.READ_NON_BLOCKING)
+            } catch (_: Throwable) {
+                -1
+            }
+            val ch = rr.channelCount.coerceAtLeast(1)
+            var e = 0.0
+            var i = 0
+            while (i + ch <= got) {
+                var v = 0f
+                for (c in 0 until ch) v += refShorts[i + c]
+                v /= (32768f * ch)
+                e += v * v
+                refFifo[refWr] = v
+                refWr = (refWr + 1) % refFifo.size
+                if (refFill < refFifo.size) refFill++ else refRd = (refRd + 1) % refFifo.size
+                i += ch
+            }
+            if (got > 0) refDb = (10 * log10(e / (got / ch) + 1e-12)).toFloat()
+        }
+        // Her copy must stay in step with the mic sample for sample, or the canceller loses its
+        // lock. If it ran short (zeros were used), skip the same number of samples once more has
+        // arrived; never keep more than 0.2 s waiting.
+        while (refDebt > 0 && refFill > n + REF_CUSHION) {
+            refRd = (refRd + 1) % refFifo.size
+            refFill--
+            refDebt--
+        }
+        while (refFill > SR / 5) {
+            refRd = (refRd + 1) % refFifo.size
+            refFill--
+        }
+        for (k in 0 until n) {
+            if (refFill > 0) {
+                dst[k] = refFifo[refRd]
+                refRd = (refRd + 1) % refFifo.size
+                refFill--
+            } else {
+                dst[k] = 0f
+                refDebt++
+            }
+        }
+    }
+
+    private fun closeHerVoice() {
+        refRecord?.let {
+            try {
+                it.stop()
+            } catch (_: Throwable) {
+            }
+            it.release()
+        }
+        refRecord = null
+        aec = null
+        val pol = refPolicy ?: return
+        try {
+            AudioManager::class.java.getMethod("unregisterAudioPolicy", pol.javaClass).invoke(audio, pol)
+        } catch (_: Throwable) {
+            try {
+                AudioManager::class.java.getMethod("unregisterAudioPolicyAsync", pol.javaClass).invoke(audio, pol)
+            } catch (_: Throwable) {
+            }
+        }
+        refPolicy = null
     }
 
     // ── Audio loop ──────────────────────────────────────────────────────────
@@ -789,6 +970,10 @@ class VoiceService : IVoiceService.Stub {
         val buf = FloatArray(n)
         val sbuf = FloatArray(n * 2)
         val vbuf = FloatArray(n)
+        val topIn = FloatArray(n)
+        val mouthIn = FloatArray(n)
+        val mouthOut = FloatArray(n)
+        val refBlk = FloatArray(n)
         fbBlocks = 0
         fbSame = 0
         rawPos = 0; rawFilled = false
@@ -865,7 +1050,9 @@ class VoiceService : IVoiceService.Stub {
                         continue
                     }
                     got = r / 2
-                    for (i in 0 until got) keepRaw(sbuf[2 * i], sbuf[2 * i + 1])
+                    val ae = aec
+                    if (ae != null) readHer(refBlk, got)
+                    for (i in 0 until got) keepRaw(sbuf[2 * i], sbuf[2 * i + 1], if (ae != null) refBlk[i] else 0f)
                     if (checkFeedback) {
                         // If VoiceLift is fed its own output, both channels become identical copies.
                         var sab = 0.0; var saa = 0.0; var sbb = 0.0
@@ -890,6 +1077,15 @@ class VoiceService : IVoiceService.Stub {
                         }
                     }
                     if ((flags and Flags.PASSTHROUGH) != 0) {
+                        if (ae != null) {
+                            // take her echo out of the mouth mic first (untouched if there's none)
+                            for (i in 0 until got) {
+                                topIn[i] = sbuf[2 * i]
+                                mouthIn[i] = sbuf[2 * i + 1]
+                            }
+                            ae.process(mouthIn, topIn, refBlk, got, mouthOut)
+                            for (i in 0 until got) sbuf[2 * i + 1] = mouthOut[i]
+                        }
                         val gc = gap
                         if (gc != null) gc.process(sbuf, got, buf, vbuf)
                         else for (i in 0 until got) {
@@ -971,6 +1167,7 @@ class VoiceService : IVoiceService.Stub {
         whoListens = ""
         bypass?.releaseAll()
         bypass = null
+        closeHerVoice()
         gap = null
         gold = null
         stereo = false
@@ -1009,6 +1206,9 @@ class VoiceService : IVoiceService.Stub {
         private const val RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET = 2 // 0x1 shl 1
         private const val RULE_MATCH_UID = 4 // 0x1 shl 2
         private const val ROUTE_FLAG_LOOP_BACK = 2 // 0x1 shl 1
+        private const val ROUTE_FLAG_LOOP_BACK_RENDER = 3 // loop back + render: a copy, still plays
+        private const val RULE_MATCH_ATTRIBUTE_USAGE = 1
+        private const val REF_CUSHION = 240
         private const val USAGE_VIRTUAL_SOURCE = 15
     }
 }

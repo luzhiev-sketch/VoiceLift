@@ -40,6 +40,9 @@ object Flags {
     /** Earpiece echo cut (part of the background cut): her voice leaking from the earpiece. */
     const val ECHO_CUT = 4096
 
+    /** Echo canceller: gets her voice from the call (her copy) and subtracts its echo. */
+    const val HER_AEC = 8192
+
     /**
      * Mic preset VoiceLift itself records with. Always MIC (build 10's sound, both mics work):
      * build 18 switched to VOICE_PERFORMANCE when "Everywhere" was on, and on the Poco F6 that
