@@ -9,9 +9,12 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
@@ -75,7 +78,20 @@ class VoiceService : IVoiceService.Stub {
     @Volatile private var feedbackFail = false
     private var fbBlocks = 0
     private var fbSame = 0
-    @Volatile private var bypassThread: Thread? = null
+    @Volatile private var monitorThread: Thread? = null
+
+    // Auto-sleep: mic + processing off while no app is listening, back on by itself when one is.
+    @Volatile private var sleepable = false
+    @Volatile private var wantAwake = true
+    @Volatile private var asleep = false
+    @Volatile private var whoListens = ""
+    private val sleepLock = Object()
+    private val monitorLock = Object()
+    private var monitorKick = false
+    private var lastListenAt = 0L
+    private var lastMonitorErr = ""
+    private var recCb: AudioManager.AudioRecordingCallback? = null
+    private var cbThread: HandlerThread? = null
     @Volatile private var stereo = false
     @Volatile private var near: NearField? = null
 
@@ -183,24 +199,20 @@ class VoiceService : IVoiceService.Stub {
             }
         }
 
+        sleepable = (f and Flags.AUTOSLEEP) != 0 &&
+            (f and (Flags.TONE or Flags.APP_CAPTURE or Flags.VOICENOTES)) == 0
+        wantAwake = true
+        asleep = false
+        whoListens = ""
+        lastListenAt = SystemClock.uptimeMillis()
         running = true
         worker = Thread({ loop() }, "VoiceLift-DSP").also { it.start() }
         if ((f and Flags.BYPASS_FILTER) != 0) {
-            val b = FilterBypass(am) { log(it) }
-            bypass = b
+            bypass = FilterBypass(am) { log(it) }
             log("phone filter bypass: on (watching call recordings)")
-            bypassThread = Thread({
-                while (running) {
-                    try {
-                        b.poll()
-                    } catch (t: Throwable) {
-                        log("bypass: ${t.msg()}")
-                    }
-                    SystemClock.sleep(700)
-                }
-                b.releaseAll()
-            }, "VoiceLift-bypass").also { it.start() }
         }
+        if (sleepable) log("auto-sleep: on (mic off while no app uses it, wakes by itself)")
+        if (bypass != null || sleepable) startMonitor(am)
         if ((f and Flags.PASSTHROUGH) != 0) {
             log("pure path: your mouth mic (no build-10 processing)")
             if ((f and Flags.GAPCUT) != 0) {
@@ -278,7 +290,16 @@ class VoiceService : IVoiceService.Stub {
         val sb = StringBuilder()
         if (running) {
             sb.append("● RUNNING").append(if ((flags and Flags.TONE) != 0) "  (test tone)" else "").append('\n')
-            sb.append(String.format(Locale.US, "in %.0f dB   out %.0f dB\n", inDb, outDb))
+            if (asleep) {
+                sb.append("asleep (saving battery): no app is using your mic.\n")
+                sb.append("Wakes by itself when a call or voice room starts.\n")
+            } else {
+                sb.append(String.format(Locale.US, "in %.0f dB   out %.0f dB\n", inDb, outDb))
+                if (sleepable) {
+                    val w = whoListens
+                    sb.append(if (w.isEmpty()) "awake: no app using the mic, sleeping in a few seconds\n" else "awake: $w is using the mic\n")
+                }
+            }
             sb.append("blocks $blocks   silent $silentBlocks   errors $errors\n")
             bypass?.let { sb.append(it.summary).append('\n') }
             gap?.let { sb.append(if (it.cutting) "background cut: cutting (you're quiet)\n" else "background cut: open (you're talking)\n") }
@@ -505,7 +526,7 @@ class VoiceService : IVoiceService.Stub {
         return try {
             val end = rawPos
             val total = if (rawFilled) rawRing.size else end
-            if (total < SR * 2) return if (running) "Talk a few more seconds, then tap again" else "VoiceLift is stopped: tap Start, talk ~15 s, then tap this while it is still running"
+            if (total < SR * 2) return if (running && asleep) "VoiceLift is asleep (no app is using the mic). Start the self test or a call, talk ~15 s, then tap this" else if (running) "Talk a few more seconds, then tap again" else "VoiceLift is stopped: tap Start, talk ~15 s, then tap this while it is still running"
             val pcm = ShortArray(total)
             if (rawFilled) {
                 System.arraycopy(rawRing, end, pcm, 0, rawRing.size - end)
@@ -529,6 +550,153 @@ class VoiceService : IVoiceService.Stub {
         } catch (t: Throwable) {
             log("save raw failed: ${t.msg()}")
             "Save failed: ${t.msg()}"
+        }
+    }
+
+    // ── Auto-sleep + filter bypass watcher ─────────────────────────────────
+
+    /** Presets VoiceLift feeds (see registerPolicy). An app recording with one of them hears VoiceLift. */
+    private fun fedPresets(f: Int): Set<Int> {
+        val s = mutableSetOf(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+        if ((f and Flags.ALSO_MIC) != 0) {
+            s += MediaRecorder.AudioSource.CAMCORDER
+            s += MediaRecorder.AudioSource.VOICE_RECOGNITION
+            s += MediaRecorder.AudioSource.UNPROCESSED
+        }
+        return s
+    }
+
+    private fun kickMonitor() {
+        synchronized(monitorLock) {
+            monitorKick = true
+            monitorLock.notifyAll()
+        }
+    }
+
+    /**
+     * One watcher for both jobs. Android tells us the moment any app starts or stops recording
+     * (recording callback); a check every 0.7 s is the backup in case that message never comes.
+     */
+    private fun startMonitor(am: AudioManager) {
+        val fed = fedPresets(flags)
+        try {
+            val ht = HandlerThread("VoiceLift-rec-cb").also { it.start() }
+            cbThread = ht
+            val cb = object : AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
+                    kickMonitor()
+                }
+            }
+            am.registerAudioRecordingCallback(cb, Handler(ht.looper))
+            recCb = cb
+        } catch (t: Throwable) {
+            log("recording watch: ${t.msg()} (checking every 0.7 s instead)")
+        }
+        lastMonitorErr = ""
+        monitorThread = Thread({
+            while (running) {
+                try {
+                    val configs = am.activeRecordingConfigurations
+                    bypass?.update(configs)
+                    if (sleepable) decideSleep(configs, fed)
+                } catch (t: Throwable) {
+                    val m = t.msg()
+                    if (m != lastMonitorErr) log("watcher: $m")
+                    lastMonitorErr = m
+                    // Can't see who records: stay awake rather than risk a silent call.
+                    if (sleepable && !wantAwake) setAwake(true)
+                    lastListenAt = SystemClock.uptimeMillis()
+                }
+                synchronized(monitorLock) {
+                    if (running && !monitorKick) {
+                        try {
+                            monitorLock.wait(700)
+                        } catch (_: InterruptedException) {
+                        }
+                    }
+                    monitorKick = false
+                }
+            }
+            bypass?.releaseAll()
+        }, "VoiceLift-monitor").also { it.start() }
+    }
+
+    private fun decideSleep(configs: List<AudioRecordingConfiguration>, fed: Set<Int>) {
+        val now = SystemClock.uptimeMillis()
+        val users = configs.filter { it.clientAudioSource in fed }
+        if (users.isNotEmpty()) {
+            lastListenAt = now
+            whoListens = users.map { presetLabel(it.clientAudioSource) }.distinct().joinToString(" + ")
+            if (!wantAwake) {
+                log("waking up: $whoListens started")
+                setAwake(true)
+            }
+        } else {
+            whoListens = ""
+            if (wantAwake && now - lastListenAt >= SLEEP_AFTER_MS) {
+                log("asleep: no app is using the mic (wakes by itself)")
+                setAwake(false)
+            }
+        }
+    }
+
+    private fun presetLabel(src: Int): String = when (src) {
+        MediaRecorder.AudioSource.VOICE_COMMUNICATION -> "a call / voice chat"
+        MediaRecorder.AudioSource.CAMCORDER -> "camera / video"
+        MediaRecorder.AudioSource.VOICE_RECOGNITION -> "voice typing"
+        MediaRecorder.AudioSource.UNPROCESSED -> "a recorder"
+        else -> "an app"
+    }
+
+    private fun setAwake(v: Boolean) {
+        wantAwake = v
+        synchronized(sleepLock) { sleepLock.notifyAll() }
+    }
+
+    /** Mic off, inject track paused. Processing state is kept, so waking is instant. */
+    private fun pauseHw() {
+        try {
+            record?.stop()
+        } catch (t: Throwable) {
+            log("mic stop: ${t.msg()}")
+        }
+        try {
+            track?.pause()
+            track?.flush()
+        } catch (t: Throwable) {
+            log("track pause: ${t.msg()}")
+        }
+        asleep = true
+        inDb = -120f
+        outDb = -120f
+    }
+
+    private fun resumeHw(): Boolean {
+        try {
+            track?.play()
+        } catch (t: Throwable) {
+            log("track play: ${t.msg()}")
+        }
+        val r = record
+        if (r == null) {
+            asleep = false
+            return true
+        }
+        return try {
+            r.startRecording()
+            val ok = r.recordingState == AudioRecord.RECORDSTATE_RECORDING
+            if (ok) {
+                gap?.clearDelay()
+                asleep = false
+            } else {
+                errors++
+                if (errors % 20 == 1L) log("mic didn't restart yet, retrying")
+            }
+            ok
+        } catch (t: Throwable) {
+            errors++
+            if (errors % 20 == 1L) log("mic restart: ${t.msg()}")
+            false
         }
     }
 
@@ -556,9 +724,27 @@ class VoiceService : IVoiceService.Stub {
         var phase = 0.0
         var toneSample = 0L
         val step = 2.0 * PI * 440.0 / SR
+        var hwOn = true
 
         while (running) {
             try {
+                if (sleepable && !wantAwake) {
+                    if (hwOn) {
+                        pauseHw()
+                        hwOn = false
+                    }
+                    synchronized(sleepLock) {
+                        while (running && !wantAwake) sleepLock.wait(1000)
+                    }
+                    continue
+                }
+                if (!hwOn) {
+                    if (!resumeHw()) {
+                        SystemClock.sleep(300)
+                        continue
+                    }
+                    hwOn = true
+                }
                 if (ver != paramsVersion) {
                     ver = paramsVersion
                     dsp.set(params)
@@ -685,6 +871,8 @@ class VoiceService : IVoiceService.Stub {
 
     private fun stopInternal() {
         running = false
+        synchronized(sleepLock) { sleepLock.notifyAll() }
+        kickMonitor()
         worker?.let {
             try {
                 it.join(500)
@@ -697,8 +885,14 @@ class VoiceService : IVoiceService.Stub {
             it.release()
         }
         record = null
-        bypassThread?.let { runCatching { it.join(1500) } }
-        bypassThread = null
+        monitorThread?.let { runCatching { it.join(1500) } }
+        monitorThread = null
+        recCb?.let { cb -> runCatching { audio?.unregisterAudioRecordingCallback(cb) } }
+        recCb = null
+        cbThread?.quitSafely()
+        cbThread = null
+        asleep = false
+        whoListens = ""
         bypass?.releaseAll()
         bypass = null
         gap = null
@@ -734,6 +928,7 @@ class VoiceService : IVoiceService.Stub {
 
     companion object {
         private const val SR = 48000
+        private const val SLEEP_AFTER_MS = 3000L
         private const val RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET = 2 // 0x1 shl 1
         private const val RULE_MATCH_UID = 4 // 0x1 shl 2
         private const val ROUTE_FLAG_LOOP_BACK = 2 // 0x1 shl 1

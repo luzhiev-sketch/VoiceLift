@@ -1,6 +1,7 @@
 package com.luzhiev.voicelift
 
 import android.media.AudioManager
+import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.media.audiofx.AudioEffect
 import java.util.UUID
@@ -34,6 +35,12 @@ class FilterBypass(private val am: AudioManager, private val log: (String) -> Un
             summary = "phone filter: can't list recordings (${t.javaClass.simpleName})"
             return
         }
+        update(configs)
+    }
+
+    /** Same as poll(), with the list of active recordings already in hand. */
+    @Synchronized
+    fun update(configs: List<AudioRecordingConfiguration>) {
         val live = HashSet<Int>()
         for (c in configs) {
             if (c.clientAudioSource != MediaRecorder.AudioSource.VOICE_COMMUNICATION) continue

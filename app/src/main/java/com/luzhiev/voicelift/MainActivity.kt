@@ -68,6 +68,7 @@ class MainActivity : Activity() {
     private lateinit var bypassBox: CheckBox
     private lateinit var rawBox2: CheckBox
     private lateinit var gapBox: CheckBox
+    private lateinit var sleepBox: CheckBox
     private lateinit var goldBox: CheckBox
     private lateinit var notesBox: CheckBox
     private lateinit var testInfo: TextView
@@ -234,6 +235,7 @@ class MainActivity : Activity() {
         if (gapBox.isChecked) f = f or Flags.GAPCUT
         if (goldBox.isChecked) f = f or Flags.GOLD
         if (notesBox.isChecked) f = f or Flags.VOICENOTES
+        if (sleepBox.isChecked) f = f or Flags.AUTOSLEEP
         return f
     }
 
@@ -602,6 +604,11 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("gapcut", true)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("gapcut", c).apply() }
         }
+        sleepBox = CheckBox(this).apply {
+            text = "Auto-sleep when no app uses the mic (saves battery)"
+            isChecked = prefs.getBoolean("autoSleep", true)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("autoSleep", c).apply() }
+        }
         toneBox = CheckBox(this).apply {
             text = "Test tone (check routing, no mic)"
             isChecked = prefs.getBoolean("tone", false)
@@ -617,7 +624,7 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("bottom", true)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bottom", c).apply() }
         }
-        for (v in listOf(bypassBox, rawBox2, gapBox, toneBox, rawBox, bottomBox)) adv.addView(v)
+        for (v in listOf(bypassBox, sleepBox, rawBox2, gapBox, toneBox, rawBox, bottomBox)) adv.addView(v)
         adv.addView(TextView(this).apply {
             text = "Gold sliders apply live. The other sliders only matter with the PURE path unticked."
             textSize = 12f
