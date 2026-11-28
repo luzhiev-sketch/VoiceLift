@@ -37,6 +37,9 @@ object Flags {
     /** Start on boot: the engine remembers it was on and starts itself the next time it's created. */
     const val BOOT_START = 2048
 
+    /** Earpiece echo cut (part of the background cut): her voice leaking from the earpiece. */
+    const val ECHO_CUT = 4096
+
     /**
      * Mic preset VoiceLift itself records with. Always MIC (build 10's sound, both mics work):
      * build 18 switched to VOICE_PERFORMANCE when "Everywhere" was on, and on the Poco F6 that

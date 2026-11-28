@@ -221,8 +221,9 @@ class VoiceService : IVoiceService.Stub {
         if ((f and Flags.PASSTHROUGH) != 0) {
             log("pure path: your mouth mic (no build-10 processing)")
             if ((f and Flags.GAPCUT) != 0) {
-                gap = GapCut(SR.toDouble())
+                gap = GapCut(SR.toDouble(), echoCut = (f and Flags.ECHO_CUT) != 0)
                 log("light background cut: only between your words (-10 dB)")
+                if ((f and Flags.ECHO_CUT) != 0) log("earpiece echo cut: on (her voice from the top of the phone)")
             }
             if ((f and Flags.GOLD) != 0) {
                 gold = Gold(SR.toDouble()).also { setGold(it, params) }
@@ -252,7 +253,7 @@ class VoiceService : IVoiceService.Stub {
                 return
             }
             val tmp = java.io.File("$AUTO_FILE.tmp")
-            tmp.writeText("$f\n" + p.joinToString(",") + "\n")
+            tmp.writeText("$f\n" + p.joinToString(",") + "\nv31\n")
             if (!tmp.renameTo(file)) throw java.io.IOException("rename failed")
             autoErr = false
         } catch (t: Throwable) {
@@ -275,7 +276,9 @@ class VoiceService : IVoiceService.Stub {
             log("start on boot: can't read settings (${t.msg()})")
             return
         }
-        val f = lines.getOrNull(0)?.trim()?.toIntOrNull() ?: return
+        var f = lines.getOrNull(0)?.trim()?.toIntOrNull() ?: return
+        // Saved by build 30 (no version line): turn on what's new since, like a fresh Start would.
+        if (lines.size < 3) f = f or Flags.ECHO_CUT
         val p = lines.getOrNull(1)?.split(',')?.mapNotNull { it.trim().toFloatOrNull() }?.toFloatArray() ?: return
         if (!persistable(f) || p.size < 6) return
         synchronized(startLock) {
@@ -369,7 +372,13 @@ class VoiceService : IVoiceService.Stub {
             }
             sb.append("blocks $blocks   silent $silentBlocks   errors $errors\n")
             bypass?.let { sb.append(it.summary).append('\n') }
-            gap?.let { sb.append(if (it.cutting) "background cut: cutting (you're quiet)\n" else "background cut: open (you're talking)\n") }
+            gap?.let {
+                sb.append(if (it.cutting) "background cut: cutting (you're quiet)\n" else "background cut: open (you're talking)\n")
+                if ((flags and Flags.ECHO_CUT) != 0) {
+                    sb.append(String.format(Locale.US, "earpiece echo cut: %s, her voice cut %.0f s so far\n",
+                        if (it.echoCutting) "cutting now" else "ready", it.echoSeconds))
+                }
+            }
             val nf = near
             if (feedbackFail) sb.append("VOICE MESSAGES MODE FAILED on this phone: untick it and Start again\n")
             if ((flags and Flags.PASSTHROUGH) == 0) {
