@@ -75,9 +75,6 @@ class VoiceService : IVoiceService.Stub {
     @Volatile private var errors = 0L
     @Volatile private var bypass: FilterBypass? = null
     @Volatile private var gap: GapCut? = null
-    @Volatile private var ai: AiDenoise? = null
-    private val vDelay = FloatArray(8192)
-    private var vPos = 0
 
     // Echo canceller: her voice as the call plays it (a copy), lined up with the mic blocks.
     @Volatile private var aec: Aec? = null
@@ -258,15 +255,6 @@ class VoiceService : IVoiceService.Stub {
                 log("light background cut: only between your words (-10 dB)")
                 if ((f and Flags.ECHO_CUT) != 0) log("earpiece echo cut: on (her voice from the top of the phone)")
             }
-            if ((f and Flags.AI_DENOISE) != 0) {
-                try {
-                    ai = AiDenoise(base, aiStrength(params)) { log(it) }
-                    log("AI background removal: loading model… (max ${aiStrength(params).toInt()} dB)")
-                } catch (t: Throwable) {
-                    ai = null
-                    log("AI background removal unavailable: ${t.msg()}")
-                }
-            }
             if ((f and Flags.GOLD) != 0) {
                 gold = Gold(SR.toDouble()).also { setGold(it, params) }
                 log("gold voice: less nasal ${goldP(params, 9)} dB, depth ${goldP(params, 10)} dB, layers ${goldP(params, 11).toInt()}%")
@@ -428,7 +416,6 @@ class VoiceService : IVoiceService.Stub {
                     },
                 )
             }
-            ai?.let { sb.append(if (it.ready) "AI background removal: on\n" else "AI background removal: loading…\n") }
             gap?.let {
                 sb.append(if (it.cutting) "background cut: cutting (you're quiet)\n" else "background cut: open (you're talking)\n")
                 if ((flags and Flags.ECHO_CUT) != 0) {
@@ -646,8 +633,6 @@ class VoiceService : IVoiceService.Stub {
     }
 
     private fun goldP(p: FloatArray, i: Int): Double = (if (p.size > i) p[i] else Dsp.DEFAULTS[i]).toDouble()
-    private fun aiStrength(p: FloatArray): Float = if (p.size > 12) p[12] else 12f
-
     // The depth slider made up for the normal mic cutting your low notes; the deep mic keeps them,
     // so 9 dB less boost (slider 9 = natural, anything above adds extra).
     private fun setGold(g: Gold, p: FloatArray) = g.set(
@@ -1190,7 +1175,6 @@ class VoiceService : IVoiceService.Stub {
                     ver = paramsVersion
                     dsp.set(params)
                     gold?.let { setGold(it, params) }
-                    ai?.setStrength(aiStrength(params))
                     near?.setFocus(focusOf(params))
                 }
                 val got: Int
@@ -1281,22 +1265,6 @@ class VoiceService : IVoiceService.Stub {
                             buf[i] = sbuf[2 * i + 1] // mouth mic (ch1), untouched
                             vbuf[i] = 1f
                         }
-                        val a = ai
-                        if (a != null) {
-                            try {
-                                a.process(buf, got)
-                                // keep the 'you're talking' track lined up with the AI's delay
-                                val d = a.latency.coerceAtMost(vDelay.size - 1)
-                                for (i in 0 until got) {
-                                    vDelay[vPos] = vbuf[i]
-                                    vbuf[i] = vDelay[(vPos - d + vDelay.size) % vDelay.size]
-                                    vPos = (vPos + 1) % vDelay.size
-                                }
-                            } catch (t: Throwable) {
-                                ai = null
-                                log("AI background removal stopped: ${t.msg()}")
-                            }
-                        }
                         gold?.process(buf, got, vbuf)
                     } else {
                         near?.process(sbuf, got, buf)
@@ -1374,8 +1342,6 @@ class VoiceService : IVoiceService.Stub {
         bypass?.releaseAll()
         bypass = null
         closeHerVoice()
-        ai?.release()
-        ai = null
         gap = null
         gold = null
         stereo = false

@@ -55,7 +55,6 @@ class MainActivity : Activity() {
         Knob("gNasal", "PURE gold: less nasal (1.1 kHz)", 0f, 10f, Dsp.DEFAULTS[9], " dB"),
         Knob("gDepth", "PURE gold: depth (80 Hz)", 0f, 12f, Dsp.DEFAULTS[10], " dB"),
         Knob("gLayers", "PURE gold: layers + sparkle", 0f, 100f, Dsp.DEFAULTS[11], " %"),
-        Knob("gAiDb", "AI background removal: max (lower = safer for breaths)", 0f, 30f, Dsp.DEFAULTS[12], " dB"),
     )
     private val values = FloatArray(knobs.size)
 
@@ -73,7 +72,6 @@ class MainActivity : Activity() {
     private lateinit var echoBox: CheckBox
     private lateinit var aecBox: CheckBox
     private lateinit var deepBox: CheckBox
-    private lateinit var aiBox: CheckBox
     private lateinit var goldBox: CheckBox
     private lateinit var notesBox: CheckBox
     private lateinit var bootBox: CheckBox
@@ -237,7 +235,6 @@ class MainActivity : Activity() {
         if (echoBox.isChecked) f = f or Flags.ECHO_CUT
         if (aecBox.isChecked) f = f or Flags.HER_AEC
         if (deepBox.isChecked) f = f or Flags.DEEP_MIC
-        if (aiBox.isChecked) f = f or Flags.AI_DENOISE
         if (bootBox.isChecked) f = f or Flags.BOOT_START
         return f
     }
@@ -541,11 +538,6 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("deepMic", false)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("deepMic", c).apply() }
         }
-        aiBox = CheckBox(this).apply {
-            text = "AI background removal (DeepFilterNet): also during your words. Tap Start after changing."
-            isChecked = prefs.getBoolean("aiDenoise", false)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("aiDenoise", c).apply() }
-        }
         alsoMicBox = CheckBox(this).apply {
             text = "Everywhere: also camera/video apps (TikTok etc.) and voice typing"
             isChecked = prefs.getBoolean("alsoMic", false)
@@ -567,7 +559,6 @@ class MainActivity : Activity() {
         }
         root.addView(goldBox)
         root.addView(deepBox)
-        root.addView(aiBox)
         root.addView(alsoMicBox)
         root.addView(notesBox)
         root.addView(bootBox)
