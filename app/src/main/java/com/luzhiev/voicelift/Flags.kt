@@ -40,15 +40,6 @@ object Flags {
     /** Earpiece echo cut (part of the background cut): her voice leaking from the earpiece. */
     const val ECHO_CUT = 4096
 
-    /** Echo canceller: gets her voice from the call (her copy) and subtracts its echo. */
-    const val HER_AEC = 8192
-
-    /**
-     * Deep mic: record with UNPROCESSED. The Poco's normal mode cuts everything under ~100 Hz
-     * (his base note is ~76 Hz) and part of the top; unprocessed keeps both (depth test, build 33).
-     */
-    const val DEEP_MIC = 32768
-
     /**
      * Mic preset VoiceLift itself records with. Always MIC (build 10's sound, both mics work):
      * build 18 switched to VOICE_PERFORMANCE when "Everywhere" was on, and on the Poco F6 that
@@ -56,7 +47,6 @@ object Flags {
      * So "Everywhere" never feeds MIC-preset apps (that would make VoiceLift hear itself).
      */
     fun captureSource(flags: Int, unprocessedOk: Boolean): Int = when {
-        (flags and DEEP_MIC) != 0 -> android.media.MediaRecorder.AudioSource.UNPROCESSED
         (flags and RAW) != 0 && unprocessedOk && (flags and ALSO_MIC) == 0 -> android.media.MediaRecorder.AudioSource.UNPROCESSED
         else -> android.media.MediaRecorder.AudioSource.MIC
     }

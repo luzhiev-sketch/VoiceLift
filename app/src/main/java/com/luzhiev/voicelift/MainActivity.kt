@@ -70,8 +70,6 @@ class MainActivity : Activity() {
     private lateinit var gapBox: CheckBox
     private lateinit var sleepBox: CheckBox
     private lateinit var echoBox: CheckBox
-    private lateinit var aecBox: CheckBox
-    private lateinit var deepBox: CheckBox
     private lateinit var goldBox: CheckBox
     private lateinit var notesBox: CheckBox
     private lateinit var bootBox: CheckBox
@@ -233,8 +231,6 @@ class MainActivity : Activity() {
         if (notesBox.isChecked) f = f or Flags.VOICENOTES
         if (sleepBox.isChecked) f = f or Flags.AUTOSLEEP
         if (echoBox.isChecked) f = f or Flags.ECHO_CUT
-        if (aecBox.isChecked) f = f or Flags.HER_AEC
-        if (deepBox.isChecked) f = f or Flags.DEEP_MIC
         if (bootBox.isChecked) f = f or Flags.BOOT_START
         return f
     }
@@ -533,11 +529,6 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("gold", true)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("gold", c).apply() }
         }
-        deepBox = CheckBox(this).apply {
-            text = "Deep mic (unprocessed): keeps your lowest notes and more crispness. Tap Start after changing."
-            isChecked = prefs.getBoolean("deepMic", false)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("deepMic", c).apply() }
-        }
         alsoMicBox = CheckBox(this).apply {
             text = "Everywhere: also camera/video apps (TikTok etc.) and voice typing"
             isChecked = prefs.getBoolean("alsoMic", false)
@@ -558,7 +549,6 @@ class MainActivity : Activity() {
             }
         }
         root.addView(goldBox)
-        root.addView(deepBox)
         root.addView(alsoMicBox)
         root.addView(notesBox)
         root.addView(bootBox)
@@ -646,11 +636,6 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("echoCut", true)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("echoCut", c).apply() }
         }
-        aecBox = CheckBox(this).apply {
-            text = "Echo canceller: uses her voice from the call to remove her echo, also while you both talk"
-            isChecked = prefs.getBoolean("aec", true)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("aec", c).apply() }
-        }
         sleepBox = CheckBox(this).apply {
             text = "Auto-sleep when no app uses the mic (saves battery)"
             isChecked = prefs.getBoolean("autoSleep", true)
@@ -671,7 +656,7 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("bottom", true)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bottom", c).apply() }
         }
-        for (v in listOf(bypassBox, sleepBox, rawBox2, gapBox, echoBox, aecBox, toneBox, rawBox, bottomBox)) adv.addView(v)
+        for (v in listOf(bypassBox, sleepBox, rawBox2, gapBox, echoBox, toneBox, rawBox, bottomBox)) adv.addView(v)
         adv.addView(TextView(this).apply {
             text = "Gold sliders apply live. The other sliders only matter with the PURE path unticked."
             textSize = 12f
@@ -680,21 +665,6 @@ class MainActivity : Activity() {
         val goldFirst = knobs.indices.filter { knobs[it].key.startsWith("g") } + knobs.indices.filter { !knobs[it].key.startsWith("g") }
         for (i in goldFirst) addSlider(adv, i)
 
-        adv.addView(Button(this).apply {
-            text = "Depth test: tap, then talk non-stop ~30 s"
-            setOnClickListener {
-                val s = service
-                if (s == null) {
-                    testInfo.text = "Engine not connected yet"
-                } else {
-                    testInfo.text = "Depth test running: talk non-stop in your normal voice for ~30 s…"
-                    Thread {
-                        val r = try { s.depthTest() } catch (t: Throwable) { "Depth test failed: ${t.message}" }
-                        runOnUiThread { testInfo.text = r }
-                    }.start()
-                }
-            }
-        })
         adv.addView(Button(this).apply {
             text = "Save raw mics (last 15 s, for tuning)"
             setOnClickListener {
