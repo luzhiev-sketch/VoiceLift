@@ -94,6 +94,16 @@ class VoiceService : IVoiceService.Stub {
     private var recCb: AudioManager.AudioRecordingCallback? = null
     private var cbThread: HandlerThread? = null
     private val startLock = Object()
+    // Speaker: while the call plays on the loudspeaker, VoiceLift steps aside (policy removed) so
+    // the call app gets the phone's own mic + Xiaomi's call processing, which cancels her echo.
+    @Volatile private var speakerAside = false
+    @Volatile private var aside = false
+    @Volatile private var hwPaused = false
+    private var spkPendingSince = 0L
+    private val policyLock = Object()
+    private var policyCtx: Context? = null
+    private var commListener: AudioManager.OnCommunicationDeviceChangedListener? = null
+    private var modeListener: AudioManager.OnModeChangedListener? = null
     @Volatile private var autoErr = false
     @Volatile private var stereo = false
     @Volatile private var near: NearField? = null
@@ -131,7 +141,16 @@ class VoiceService : IVoiceService.Stub {
         destroy()
     }
 
-    override fun start(p: FloatArray?, f: Int): String = synchronized(startLock) { startLocked(p, f) }
+    override fun start(p: FloatArray?, f: Int): String = synchronized(startLock) {
+        // Extra Start taps (same settings, already running) must not restart the engine: three
+        // quick restarts in a row once left it in a bad state (muffled, quiet self-test).
+        if (running && f == flags && p != null && p.contentEquals(params)) {
+            log("already running with these settings (no restart; to restart: Stop, then Start)")
+            status()
+        } else {
+            startLocked(p, f)
+        }
+    }
 
     private fun startLocked(p: FloatArray?, f: Int): String {
         feedbackFail = false
@@ -167,6 +186,7 @@ class VoiceService : IVoiceService.Stub {
             return status()
         }
         audio = am
+        policyCtx = ctx
 
         try {
             registerPolicy(ctx, am)
@@ -210,6 +230,10 @@ class VoiceService : IVoiceService.Stub {
         asleep = false
         whoListens = ""
         lastListenAt = SystemClock.uptimeMillis()
+        speakerAside = (f and Flags.SPEAKER_ASIDE) != 0
+        aside = false
+        hwPaused = false
+        spkPendingSince = 0L
         running = true
         worker = Thread({ loop() }, "VoiceLift-DSP").also { it.start() }
         if ((f and Flags.BYPASS_FILTER) != 0) {
@@ -217,7 +241,8 @@ class VoiceService : IVoiceService.Stub {
             log("phone filter bypass: on (watching call recordings)")
         }
         if (sleepable) log("auto-sleep: on (mic off while no app uses it, wakes by itself)")
-        if (bypass != null || sleepable) startMonitor(am)
+        if (speakerAside) log("speaker: on loudspeaker the phone's own call sound takes over (no echo for her)")
+        if (bypass != null || sleepable || speakerAside) startMonitor(am)
         if ((f and Flags.PASSTHROUGH) != 0) {
             log("pure path: your mouth mic (no build-10 processing)")
             if ((f and Flags.GAPCUT) != 0) {
@@ -253,7 +278,7 @@ class VoiceService : IVoiceService.Stub {
                 return
             }
             val tmp = java.io.File("$AUTO_FILE.tmp")
-            tmp.writeText("$f\n" + p.joinToString(",") + "\nv31\n")
+            tmp.writeText("$f\n" + p.joinToString(",") + "\nv38\n")
             if (!tmp.renameTo(file)) throw java.io.IOException("rename failed")
             autoErr = false
         } catch (t: Throwable) {
@@ -277,8 +302,15 @@ class VoiceService : IVoiceService.Stub {
             return
         }
         var f = lines.getOrNull(0)?.trim()?.toIntOrNull() ?: return
-        // Saved by build 30 (no version line): turn on what's new since, like a fresh Start would.
-        if (lines.size < 3) f = f or Flags.ECHO_CUT
+        // Saved by an older build: turn on what's new since, like a fresh Start would.
+        val ver = lines.getOrNull(2)?.trim()?.removePrefix("v")?.toIntOrNull() ?: 30
+        if (ver < 31) f = f or Flags.ECHO_CUT
+        if (ver < 38) {
+            // Builds 32-36 had extra bits (echo canceller, deep mic) that are gone; the phone
+            // filter switch, PURE path and test switches are fixed now; speaker step-aside is new.
+            f = (f and Flags.KNOWN and (Flags.TONE or Flags.RAW).inv()) or
+                Flags.BYPASS_FILTER or Flags.PASSTHROUGH or Flags.SPEAKER_ASIDE
+        }
         val p = lines.getOrNull(1)?.split(',')?.mapNotNull { it.trim().toFloatOrNull() }?.toFloatArray() ?: return
         if (!persistable(f) || p.size < 6) return
         synchronized(startLock) {
@@ -360,7 +392,10 @@ class VoiceService : IVoiceService.Stub {
         val sb = StringBuilder()
         if (running) {
             sb.append("● RUNNING").append(if ((flags and Flags.TONE) != 0) "  (test tone)" else "").append('\n')
-            if (asleep) {
+            if (aside) {
+                sb.append("speaker on: the phone's own call sound for now (no echo for her).\n")
+                sb.append("VoiceLift comes back by itself when you're back at your ear.\n")
+            } else if (asleep) {
                 sb.append("asleep (saving battery): no app is using your mic.\n")
                 sb.append("Wakes by itself when a call or voice room starts.\n")
             } else {
@@ -668,12 +703,34 @@ class VoiceService : IVoiceService.Stub {
         } catch (t: Throwable) {
             log("recording watch: ${t.msg()} (checking every 0.7 s instead)")
         }
+        if (speakerAside) {
+            try {
+                val ex = java.util.concurrent.Executor { it.run() }
+                val l1 = AudioManager.OnCommunicationDeviceChangedListener { kickMonitor() }
+                am.addOnCommunicationDeviceChangedListener(ex, l1)
+                commListener = l1
+                val l2 = AudioManager.OnModeChangedListener { kickMonitor() }
+                am.addOnModeChangedListener(ex, l2)
+                modeListener = l2
+            } catch (t: Throwable) {
+                log("speaker watch: ${t.msg()} (checking every 0.7 s instead)")
+            }
+        }
         lastMonitorErr = ""
         monitorThread = Thread({
             while (running) {
+                if (speakerAside) {
+                    try {
+                        checkSpeaker(am)
+                    } catch (t: Throwable) {
+                        val m = "speaker check: ${t.msg()}"
+                        if (m != lastMonitorErr) log(m)
+                        lastMonitorErr = m
+                    }
+                }
                 try {
                     val configs = am.activeRecordingConfigurations
-                    bypass?.update(configs)
+                    if (!aside) bypass?.update(configs)
                     if (sleepable) decideSleep(configs, fed)
                 } catch (t: Throwable) {
                     val m = t.msg()
@@ -686,7 +743,7 @@ class VoiceService : IVoiceService.Stub {
                 synchronized(monitorLock) {
                     if (running && !monitorKick) {
                         try {
-                            monitorLock.wait(700)
+                            monitorLock.wait(if (spkPendingSince != 0L) 150L else 700L)
                         } catch (_: InterruptedException) {
                         }
                     }
@@ -714,6 +771,75 @@ class VoiceService : IVoiceService.Stub {
                 setAwake(false)
             }
         }
+    }
+
+    // ── Speaker: step aside while the call is on the loudspeaker ───────────
+
+    /** True while a call / voice chat is going and its sound comes out of the loudspeaker. */
+    @Suppress("DEPRECATION")
+    private fun onSpeaker(am: AudioManager): Boolean {
+        val mode = am.mode
+        if (mode != AudioManager.MODE_IN_COMMUNICATION && mode != AudioManager.MODE_IN_CALL) return false
+        val d = am.communicationDevice
+        return if (d != null) d.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else am.isSpeakerphoneOn
+    }
+
+    /** Called by the watcher. A change must hold for SPK_SETTLE_MS (calls flick routes while starting). */
+    private fun checkSpeaker(am: AudioManager) {
+        val spk = onSpeaker(am)
+        if (spk == aside) {
+            spkPendingSince = 0L
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        if (spkPendingSince == 0L) {
+            spkPendingSince = now
+            return
+        }
+        if (now - spkPendingSince < SPK_SETTLE_MS) return
+        spkPendingSince = 0L
+        if (spk) stepAside() else stepBack(am)
+    }
+
+    private fun stepAside() {
+        aside = true
+        synchronized(sleepLock) { sleepLock.notifyAll() }
+        // Let the audio loop park the mic and the inject track first.
+        val until = SystemClock.uptimeMillis() + 600
+        while (!hwPaused && running && SystemClock.uptimeMillis() < until) SystemClock.sleep(10)
+        // Give the phone's own call filter back too: on speaker we want all of Xiaomi's processing.
+        bypass?.releaseAll()
+        synchronized(policyLock) {
+            if (!running) return
+            track?.let {
+                try { it.stop() } catch (_: Throwable) {}
+                it.release()
+            }
+            track = null
+            cleanupPolicy()
+        }
+        log("speaker on: phone's own call sound (VoiceLift steps aside, no echo for her)")
+    }
+
+    private fun stepBack(am: AudioManager) {
+        synchronized(policyLock) {
+            if (!running) return
+            val ctx = policyCtx ?: return
+            try {
+                registerPolicy(ctx, am)
+                openTrack()
+            } catch (t: Throwable) {
+                log("back at your ear, but VoiceLift couldn't come back: ${t.msg()}. Trying again in 3 s.")
+                track?.let { runCatching { it.release() } }
+                track = null
+                cleanupPolicy()
+                spkPendingSince = SystemClock.uptimeMillis() + 3000
+                return
+            }
+        }
+        aside = false
+        synchronized(sleepLock) { sleepLock.notifyAll() }
+        log("back at your ear: VoiceLift on again (your gold voice)")
     }
 
     private fun presetLabel(src: Int): String = when (src) {
@@ -804,13 +930,14 @@ class VoiceService : IVoiceService.Stub {
 
         while (running) {
             try {
-                if (sleepable && !wantAwake) {
+                if (aside || (sleepable && !wantAwake)) {
                     if (hwOn) {
                         pauseHw()
                         hwOn = false
                     }
+                    hwPaused = true
                     synchronized(sleepLock) {
-                        while (running && !wantAwake) sleepLock.wait(1000)
+                        while (running && (aside || (sleepable && !wantAwake))) sleepLock.wait(1000)
                     }
                     continue
                 }
@@ -821,6 +948,7 @@ class VoiceService : IVoiceService.Stub {
                     }
                     hwOn = true
                 }
+                hwPaused = false
                 if (ver != paramsVersion) {
                     ver = paramsVersion
                     dsp.set(params)
@@ -965,9 +1093,16 @@ class VoiceService : IVoiceService.Stub {
         monitorThread = null
         recCb?.let { cb -> runCatching { audio?.unregisterAudioRecordingCallback(cb) } }
         recCb = null
+        commListener?.let { l -> runCatching { audio?.removeOnCommunicationDeviceChangedListener(l) } }
+        commListener = null
+        modeListener?.let { l -> runCatching { audio?.removeOnModeChangedListener(l) } }
+        modeListener = null
         cbThread?.quitSafely()
         cbThread = null
         asleep = false
+        aside = false
+        hwPaused = false
+        spkPendingSince = 0L
         whoListens = ""
         bypass?.releaseAll()
         bypass = null
@@ -975,12 +1110,14 @@ class VoiceService : IVoiceService.Stub {
         gold = null
         stereo = false
         near = null
-        track?.let {
-            try { it.stop() } catch (_: Throwable) {}
-            it.release()
+        synchronized(policyLock) {
+            track?.let {
+                try { it.stop() } catch (_: Throwable) {}
+                it.release()
+            }
+            track = null
+            cleanupPolicy()
         }
-        track = null
-        cleanupPolicy()
     }
 
     private fun cleanupPolicy() {
@@ -1005,6 +1142,7 @@ class VoiceService : IVoiceService.Stub {
     companion object {
         private const val SR = 48000
         private const val SLEEP_AFTER_MS = 3000L
+        private const val SPK_SETTLE_MS = 300L
         private const val AUTO_FILE = "/data/local/tmp/voicelift_autostart"
         private const val RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET = 2 // 0x1 shl 1
         private const val RULE_MATCH_UID = 4 // 0x1 shl 2

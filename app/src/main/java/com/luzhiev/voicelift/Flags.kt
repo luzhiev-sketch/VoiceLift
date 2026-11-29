@@ -40,6 +40,15 @@ object Flags {
     /** Earpiece echo cut (part of the background cut): her voice leaking from the earpiece. */
     const val ECHO_CUT = 4096
 
+    // 8192, 16384, 32768 were used by builds 32-36 (echo canceller, deep mic): don't reuse.
+
+    /** Loudspeaker: step aside while the call plays on the speaker (phone's own call sound, no echo). */
+    const val SPEAKER_ASIDE = 65536
+
+    /** Every flag this build knows (older autostart files may carry bits from builds 32-36). */
+    const val KNOWN = TONE or RAW or BOTTOM_MIC or APP_CAPTURE or ALSO_MIC or BYPASS_FILTER or
+        PASSTHROUGH or GAPCUT or GOLD or VOICENOTES or AUTOSLEEP or BOOT_START or ECHO_CUT or SPEAKER_ASIDE
+
     /**
      * Mic preset VoiceLift itself records with. Always MIC (build 10's sound, both mics work):
      * build 18 switched to VOICE_PERFORMANCE when "Everywhere" was on, and on the Poco F6 that

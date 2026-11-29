@@ -61,15 +61,13 @@ class MainActivity : Activity() {
     private var service: IVoiceService? = null
     private lateinit var shizukuText: TextView
     private lateinit var statusText: TextView
-    private lateinit var toneBox: CheckBox
-    private lateinit var rawBox: CheckBox
-    private lateinit var bottomBox: CheckBox
     private lateinit var alsoMicBox: CheckBox
-    private lateinit var bypassBox: CheckBox
-    private lateinit var rawBox2: CheckBox
     private lateinit var gapBox: CheckBox
     private lateinit var sleepBox: CheckBox
     private lateinit var echoBox: CheckBox
+    private lateinit var speakerBox: CheckBox
+    private var startBusy = false
+    private var lastStartAt = 0L
     private lateinit var goldBox: CheckBox
     private lateinit var notesBox: CheckBox
     private lateinit var bootBox: CheckBox
@@ -219,23 +217,23 @@ class MainActivity : Activity() {
     // ── Engine control ──────────────────────────────────────────────────────
 
     private fun flags(): Int {
-        var f = 0
-        if (toneBox.isChecked) f = f or Flags.TONE
-        if (rawBox.isChecked) f = f or Flags.RAW
-        if (bottomBox.isChecked) f = f or Flags.BOTTOM_MIC
+        // Fixed now: phone filter off, PURE path (bare mouth mic), no test tone, normal MIC capture.
+        var f = Flags.BYPASS_FILTER or Flags.PASSTHROUGH
+        if (prefs.getBoolean("bottom", true)) f = f or Flags.BOTTOM_MIC
         if (alsoMicBox.isChecked) f = f or Flags.ALSO_MIC
-        if (bypassBox.isChecked) f = f or Flags.BYPASS_FILTER
-        if (rawBox2.isChecked) f = f or Flags.PASSTHROUGH
         if (gapBox.isChecked) f = f or Flags.GAPCUT
         if (goldBox.isChecked) f = f or Flags.GOLD
         if (notesBox.isChecked) f = f or Flags.VOICENOTES
         if (sleepBox.isChecked) f = f or Flags.AUTOSLEEP
         if (echoBox.isChecked) f = f or Flags.ECHO_CUT
+        if (speakerBox.isChecked) f = f or Flags.SPEAKER_ASIDE
         if (bootBox.isChecked) f = f or Flags.BOOT_START
         return f
     }
 
     private fun startEngine() {
+        // One tap = one start: ignore taps while starting and for 2 s after.
+        if (startBusy || android.os.SystemClock.uptimeMillis() - lastStartAt < 2000) return
         val s = service
         if (s == null) {
             statusText.text = "Engine not connected yet. Make sure Shizuku is running and granted."
@@ -252,6 +250,7 @@ class MainActivity : Activity() {
             return
         }
         statusText.text = "Starting…"
+        startBusy = true
         Thread {
             var r: String
             try {
@@ -274,7 +273,11 @@ class MainActivity : Activity() {
             } catch (t: Throwable) {
                 r = "Start error: $t"
             }
-            runOnUiThread { statusText.text = r }
+            runOnUiThread {
+                statusText.text = r
+                startBusy = false
+                lastStartAt = android.os.SystemClock.uptimeMillis()
+            }
         }.start()
     }
 
@@ -440,6 +443,16 @@ class MainActivity : Activity() {
             testInfo.text = "Saved Download/VoiceLift/$name"
         } catch (t: Throwable) {
             testInfo.text = "Save failed: $t"
+            return
+        }
+        // With VoiceLift on, also save what both mics heard, so anything odd can be explained.
+        val s = service
+        if (testWasProcessed && s != null) {
+            val first = testInfo.text
+            Thread {
+                val m = try { s.saveRaw() } catch (t: Throwable) { "raw mics not saved: ${t.message}" }
+                runOnUiThread { testInfo.text = "$first\n$m" }
+            }.start()
         }
     }
 
@@ -616,16 +629,6 @@ class MainActivity : Activity() {
         })
         root.addView(adv)
 
-        bypassBox = CheckBox(this).apply {
-            text = "Phone call filter OFF (recommended)"
-            isChecked = prefs.getBoolean("bypass", true)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bypass", c).apply() }
-        }
-        rawBox2 = CheckBox(this).apply {
-            text = "PURE path: bare mouth mic (untick = old build 10 processing)"
-            isChecked = prefs.getBoolean("passthrough", true)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("passthrough", c).apply() }
-        }
         gapBox = CheckBox(this).apply {
             text = "Background cut in your pauses only (pure path)"
             isChecked = prefs.getBoolean("gapcut", true)
@@ -641,29 +644,20 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("autoSleep", true)
             setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("autoSleep", c).apply() }
         }
-        toneBox = CheckBox(this).apply {
-            text = "Test tone (check routing, no mic)"
-            isChecked = prefs.getBoolean("tone", false)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("tone", c).apply() }
+        speakerBox = CheckBox(this).apply {
+            text = "Speaker: when you put the call on loudspeaker, the phone's own call sound takes over " +
+                "(no echo for her). Your gold voice comes back when you're back at your ear."
+            isChecked = prefs.getBoolean("speakerAside", true)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("speakerAside", c).apply() }
         }
-        rawBox = CheckBox(this).apply {
-            text = "Raw mic"
-            isChecked = prefs.getBoolean("raw", true)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("raw", c).apply() }
-        }
-        bottomBox = CheckBox(this).apply {
-            text = "Bottom mic"
-            isChecked = prefs.getBoolean("bottom", true)
-            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("bottom", c).apply() }
-        }
-        for (v in listOf(bypassBox, sleepBox, rawBox2, gapBox, echoBox, toneBox, rawBox, bottomBox)) adv.addView(v)
+        for (v in listOf(sleepBox, gapBox, echoBox, speakerBox)) adv.addView(v)
         adv.addView(TextView(this).apply {
-            text = "Gold sliders apply live. The other sliders only matter with the PURE path unticked."
+            text = "Gold sliders apply live."
             textSize = 12f
             setPadding(0, dp(8), 0, dp(4))
         })
-        val goldFirst = knobs.indices.filter { knobs[it].key.startsWith("g") } + knobs.indices.filter { !knobs[it].key.startsWith("g") }
-        for (i in goldFirst) addSlider(adv, i)
+        // Only the gold sliders: the old build-10 ones did nothing on the PURE path.
+        for (i in knobs.indices.filter { knobs[it].key.startsWith("g") }) addSlider(adv, i)
 
         adv.addView(Button(this).apply {
             text = "Save raw mics (last 15 s, for tuning)"
