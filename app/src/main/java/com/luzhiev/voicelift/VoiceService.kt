@@ -12,6 +12,7 @@ import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.Binder
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -591,7 +592,9 @@ class VoiceService : IVoiceService.Stub {
         val src = Flags.captureSource(flags, unprocessedOk)
         capSrc = src
         val deep = src == MediaRecorder.AudioSource.UNPROCESSED
-        inGain = if (deep) 10f.pow(11f / 20f) else 1f
+        // +5 dB, not +11: unprocessed has bigger peaks (no phone limiter), and +11 pushed his loud
+        // words up to ~9 dB past full scale into gold's limiter (squashed 7% of the time)
+        inGain = if (deep) 10f.pow(5f / 20f) else 1f
         swapCh = false
         // Both mics if the phone allows it: lets VoiceLift tell your close voice from far sound.
         var r = buildRecord(ctx, src, AudioFormat.CHANNEL_IN_STEREO)
@@ -602,7 +605,7 @@ class VoiceService : IVoiceService.Stub {
             if (r.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 record = r
                 swapCh = deep   // unprocessed: mouth mic comes in on ch0, put it back on ch1
-                log("mic ok, 2 mics, source=${Flags.sourceName(src)}" + if (deep) " (deep mic: +11 dB, mics swapped back, depth boost 9 dB less)" else "")
+                log("mic ok, 2 mics, source=${Flags.sourceName(src)}" + if (deep) " (deep mic: +5 dB, mics swapped back, depth boost 9 dB less)" else "")
                 return
             }
             log("stereo mic did not start, trying 1 mic")
@@ -1031,7 +1034,21 @@ class VoiceService : IVoiceService.Stub {
                 return
             }
             refPolicy = pol
-            val rec = pol.javaClass.getMethod("createAudioRecordSink", mixCls).invoke(pol, m) as AudioRecord
+            // createAudioRecordSink checks MODIFY_AUDIO_ROUTING for the *calling* app: start() runs
+            // inside a call from the VoiceLift app (no such permission), so it returned null. Check
+            // as the engine itself (shell) instead; if it still fails, build the recorder by hand.
+            val sink = try {
+                val token = Binder.clearCallingIdentity()
+                try {
+                    pol.javaClass.getMethod("createAudioRecordSink", mixCls).invoke(pol, m) as AudioRecord?
+                } finally {
+                    Binder.restoreCallingIdentity(token)
+                }
+            } catch (t: Throwable) {
+                log("echo canceller: record sink: ${t.msg()}")
+                null
+            }
+            val rec = sink ?: manualRecordSink(ShellContext(ctx), m).also { log("echo canceller: built her-voice recorder by hand") }
             if (rec.state != AudioRecord.STATE_INITIALIZED) {
                 rec.release()
                 throw IllegalStateException("her voice recorder didn't open")
@@ -1050,6 +1067,23 @@ class VoiceService : IVoiceService.Stub {
             log("echo canceller: $aecNote")
             closeHerVoice()
         }
+    }
+
+    /** Same recorder createAudioRecordSink would make: remote submix of this mix's address. */
+    @SuppressLint("MissingPermission")
+    private fun manualRecordSink(ctx: Context, m: Any): AudioRecord {
+        val reg = m.javaClass.getMethod("getRegistration").invoke(m) as String
+        val ab = AudioAttributes.Builder()
+        AudioAttributes.Builder::class.java.getMethod("setInternalCapturePreset", Int::class.javaPrimitiveType)
+            .invoke(ab, MediaRecorder.AudioSource.REMOTE_SUBMIX)
+        val addTag = AudioAttributes.Builder::class.java.getMethod("addTag", String::class.java)
+        addTag.invoke(ab, "addr=$reg")
+        addTag.invoke(ab, "fixedVolume")
+        val fmt = mixFormat()
+        val min = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+        val b = AudioRecord.Builder().setContext(ctx)
+        AudioRecord.Builder::class.java.getMethod("setAudioAttributes", AudioAttributes::class.java).invoke(b, ab.build())
+        return b.setAudioFormat(fmt).setBufferSizeInBytes(max(min, SR / 10 * 4) * 2).build()
     }
 
     /** Her copy for this mic block: everything that arrived goes in, exactly [n] samples come out. */
